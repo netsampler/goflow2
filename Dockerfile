@@ -1,5 +1,5 @@
 ARG BIN_SOURCE="builder"
-FROM golang:1.26.9-alpine3.24 AS builder
+FROM golang:1.27.4-alpine3.24 AS builder
 ARG LDFLAGS=""
 
 RUN apk --update --no-cache add git build-base gcc
