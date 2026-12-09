@@ -263,6 +263,40 @@ func getSflowPacket() *sflow.Packet {
 	return &pkt
 }
 
+func TestNetFlowCounterSelection(t *testing.T) {
+	counter := func(id uint16, value byte) netflow.DataField {
+		return netflow.DataField{Type: id, Value: []byte{0, 0, 0, value}}
+	}
+	inBytes := counter(netflow.NFV9_FIELD_IN_BYTES, 100)
+	inPackets := counter(netflow.NFV9_FIELD_IN_PKTS, 8)
+	outBytes := counter(netflow.NFV9_FIELD_OUT_BYTES, 60)
+	outPackets := counter(netflow.NFV9_FIELD_OUT_PKTS, 5)
+	zeroBytes := counter(netflow.NFV9_FIELD_OUT_BYTES, 0)
+	zeroPackets := counter(netflow.NFV9_FIELD_OUT_PKTS, 0)
+	for _, tc := range []struct {
+		name           string
+		version        uint16
+		fields         []netflow.DataField
+		bytes, packets uint64
+	}{
+		{"zero OUT after IN", 9, []netflow.DataField{inBytes, inPackets, zeroBytes, zeroPackets}, 100, 8},
+		{"active OUT before IN", 9, []netflow.DataField{outBytes, outPackets, inBytes, inPackets}, 60, 5},
+		{"active OUT with zero packets", 9, []netflow.DataField{inBytes, inPackets, outBytes, zeroPackets}, 60, 0},
+		{"OUT packets only", 9, []netflow.DataField{outPackets, inBytes, inPackets}, 100, 5},
+		{"OUT bytes only", 9, []netflow.DataField{outBytes, inBytes, inPackets}, 60, 8},
+		{"IPFIX zero post counters", 10, []netflow.DataField{inBytes, inPackets, zeroBytes, zeroPackets}, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var msg ProtoProducerMessage
+			if err := ConvertNetFlowDataSet(&msg, tc.version, 0, 0, tc.fields, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			assert.Equal(t, tc.bytes, msg.Bytes)
+			assert.Equal(t, tc.packets, msg.Packets)
+		})
+	}
+}
+
 func TestNetFlowV9Time(t *testing.T) {
 	// This test ensures the NetFlow v9 timestamps are properly calculated.
 	// It passes a baseTime = 2024-01-01 00:00:00 (in seconds) and an uptime of 2 seconds  (in milliseconds).
