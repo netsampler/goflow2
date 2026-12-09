@@ -1,17 +1,15 @@
 name: Main
 
 on:
+  workflow_call:
   push:
     branches: [ main ]
-    tags:
-      - 'v*'
   pull_request:
     branches: [ main ]
 
-env:
-  # Reuse consistent image names across packaging and manifests.
-  GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/goflow2
-  DOCKERHUB_IMAGE: docker.io/${{ github.repository_owner }}/goflow2
+concurrency:
+  group: collector-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -27,11 +25,16 @@ jobs:
     - name: Set up Go 1.x
       uses: actions/setup-go@v6
       with:
-        go-version: ^1.24
+        go-version: '1.26.9'
         cache: true
         cache-dependency-path: |
           go.sum
           go.mod
+
+    - name: Install libpcap
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libpcap-dev
 
     - name: Tidy Go Modules
       run: go mod tidy
@@ -86,7 +89,7 @@ jobs:
     needs:
     - test
     - matrix
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.goos == 'linux' && matrix.goarch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -98,10 +101,16 @@ jobs:
       with:
         fetch-depth: 0
 
+    - name: Set image names
+      run: |
+        owner="${GITHUB_REPOSITORY_OWNER,,}"
+        echo "GHCR_IMAGE=ghcr.io/$owner/goflow2" >> "$GITHUB_ENV"
+        echo "DOCKERHUB_IMAGE=docker.io/$owner/goflow2" >> "$GITHUB_ENV"
+
     - name: Set up Go 1.x
       uses: actions/setup-go@v6
       with:
-        go-version: ^1.24
+        go-version: '1.26.9'
         cache: true
         cache-dependency-path: |
           go.sum
@@ -139,10 +148,6 @@ jobs:
         fi
         echo "PREBUILT_BINARY=${BINARY_PATH}" >> "$GITHUB_ENV"
 
-    - name: Set up QEMU
-      if: matrix.package && env.DOCKER_PACKAGE == 'true'
-      uses: docker/setup-qemu-action@v4
-
     - name: Set up Docker Buildx
       if: matrix.package && env.DOCKER_PACKAGE == 'true'
       uses: docker/setup-buildx-action@v4
@@ -168,20 +173,20 @@ jobs:
           DOCKER_PUSH_FLAG="--push"
         fi
         DOCKER_SUFFIX=-${{ matrix.goarch }} \
-        DOCKER_IMAGE_PREFIXES="${{ env.DOCKERHUB_IMAGE }} ${{ env.GHCR_IMAGE }}" \
+        DOCKER_IMAGE_PREFIXES="$DOCKERHUB_IMAGE $GHCR_IMAGE" \
         DOCKER_CMD="buildx build $DOCKER_PUSH_FLAG --platform $DOCKER_PLATFORM --build-arg BIN_SOURCE=prebuilt --build-arg PREBUILT_BINARY=$PREBUILT_BINARY" \
         make docker
           
     - name: Cache user gems
-      if: matrix.package
+      if: matrix.package && github.event_name != 'pull_request'
       uses: actions/cache@v5
       with:
         path: |
           ~/.gem
           ~/.local/share/gem
-        key: ${{ runner.os }}-gems-${{ hashFiles('**/Gemfile.lock') }}
+        key: ${{ runner.os }}-${{ runner.arch }}-gems-${{ hashFiles('**/Gemfile.lock') }}
         restore-keys: |
-          ${{ runner.os }}-gems-
+          ${{ runner.os }}-${{ runner.arch }}-gems-
 
     # - name: Cache apt lists and archives
     #   if: matrix.package
@@ -196,19 +201,16 @@ jobs:
     #       ${{ runner.os }}-apt-
 
     - name: Install fpm
-      if: matrix.package
+      if: matrix.package && github.event_name != 'pull_request'
       # fpm builds both rpm and deb artifacts from the Go binaries.
       run: |
-        # if [[ "${{ steps.cache-apt.outputs.cache-hit }}" != "true" ]]; then
-        #   sudo apt-get update
-        # fi
         sudo apt-get update
         sudo apt-get install -y rpm ruby ruby-dev
         gem install --user-install fpm
         echo "$(ruby -e 'print Gem.user_dir')/bin" >> $GITHUB_PATH
         
     - name: Package
-      if: matrix.package
+      if: matrix.package && github.event_name != 'pull_request'
       env:
         GOOS: ${{ matrix.goos }}
         GOARCH: ${{ matrix.goarch }}
@@ -223,99 +225,10 @@ jobs:
         retention-days: 14
 
   manifest:
-    name: Docker Manifests
-    runs-on: ubuntu-latest
     needs: build
-    if: github.event_name != 'pull_request'
-    steps:
-    - name: Check out code into the Go module directory
-      uses: actions/checkout@v6
-      with:
-        fetch-depth: 0
-
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v4
-
-    - name: Login to DockerHub
-      uses: docker/login-action@v4
-      with:
-        username: ${{ secrets.DOCKERHUB_USERNAME }}
-        password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-    - name: Log in to GHCR
-      run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u $ --password-stdin
-
-    - name: Set VERSION for tag builds
-      if: startsWith(github.ref, 'refs/tags/')
-      run: echo "VERSION=$(git describe --tags --abbrev=0 HEAD)" >> $GITHUB_ENV
-
-    - name: Publish manifests (branch)
-      if: "!startsWith(github.ref, 'refs/tags/')"
-      shell: bash
-      # Publish branch-specific and latest tags to both registries.
-      run: |
-        images=("${{ env.DOCKERHUB_IMAGE }}" "${{ env.GHCR_IMAGE }}")
-        for image in "${images[@]}"; do
-          DOCKER_IMAGE="$image" make docker-manifest
-          DOCKER_IMAGE="$image" DOCKER_MANIFEST_TAG=latest make docker-manifest
-        done
-
-    - name: Publish manifests (tag)
-      if: startsWith(github.ref, 'refs/tags/')
-      shell: bash
-      # Tag releases get a versioned manifest plus latest.
-      run: |
-        images=("${{ env.DOCKERHUB_IMAGE }}" "${{ env.GHCR_IMAGE }}")
-        for image in "${images[@]}"; do
-          DOCKER_IMAGE="$image" DOCKER_MANIFEST_TAG="${VERSION}" make docker-manifest
-          DOCKER_IMAGE="$image" DOCKER_MANIFEST_TAG=latest make docker-manifest
-        done
-
-  release:
-    name: Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' && github.ref_type != 'tag'
     permissions:
-      contents: write
-    steps:
-    - name: Download Artifacts
-      uses: actions/download-artifact@v8
-      with:
-        path: dist
-        pattern: dist-*
-        merge-multiple: true
-
-    - name: Create Release
-      id: create_release
-      uses: actions/github-script@v7
-      with:
-        github-token: ${{ secrets.GITHUB_TOKEN }}
-        script: |
-          const tag = process.env.GITHUB_REF_NAME;
-          const { data } = await github.rest.repos.createRelease({
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            tag_name: tag,
-            name: `Release ${tag}`,
-            draft: false,
-            prerelease: false,
-          });
-          core.setOutput('upload_url', data.upload_url);
-
-    - name: Upload Release Asset
-      uses: actions/github-script@v7
-      with:
-        github-token: ${{ secrets.GITHUB_TOKEN }}
-        script: |
-          const fs = require('fs').promises;
-          const path = require('path');
-          const uploadUrl = '${{ steps.create_release.outputs.upload_url }}';
-          for (const file of await fs.readdir('./dist')) {
-            console.log('uploading', file);
-            await github.rest.repos.uploadReleaseAsset({
-              url: uploadUrl,
-              name: file,
-              data: await fs.readFile(path.join('dist', file)),
-            });
-          }
+      contents: read
+      packages: write
+    uses: ./.github/workflows/goflow2-manifest.yml
+    secrets: inherit

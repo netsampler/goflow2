@@ -16,7 +16,8 @@ import (
 // NetFlowLookFor searches for a field by type in a data field slice.
 func NetFlowLookFor(dataFields []netflow.DataField, typeId uint16) (bool, interface{}) {
 	for _, dataField := range dataFields {
-		if dataField.Type == typeId {
+		// Standard lookups must exclude enterprise elements, including explicit PEN zero.
+		if !dataField.PenProvided && dataField.Type == typeId {
 			return true, dataField.Value
 		}
 	}
@@ -276,13 +277,23 @@ func ConvertNetFlowDataSet(flowMessage *ProtoProducerMessage, version uint16, ba
 			if err := DecodeUNumber(v, &(flowMessage.Packets)); err != nil {
 				return wrapFieldErr(err)
 			}
+		// ng_netflow (FreeBSD/OPNsense) lists OUT_BYTES/OUT_PKTS after IN_BYTES/IN_PKTS
+		// and always sends them as 0: a zero OUT counter must not erase a real IN one.
 		case netflow.NFV9_FIELD_OUT_BYTES:
-			if err := DecodeUNumber(v, &(flowMessage.Bytes)); err != nil {
+			var out uint64
+			if err := DecodeUNumber(v, &out); err != nil {
 				return wrapFieldErr(err)
 			}
+			if out != 0 || flowMessage.Bytes == 0 {
+				flowMessage.Bytes = out
+			}
 		case netflow.NFV9_FIELD_OUT_PKTS:
-			if err := DecodeUNumber(v, &(flowMessage.Packets)); err != nil {
+			var out uint64
+			if err := DecodeUNumber(v, &out); err != nil {
 				return wrapFieldErr(err)
+			}
+			if out != 0 || flowMessage.Packets == 0 {
+				flowMessage.Packets = out
 			}
 
 		// L4
@@ -700,9 +711,7 @@ func SplitIPFIXSets(packetIPFIX netflow.IPFIXPacket) ([]netflow.DataFlowSet, []n
 	return dataFlowSet, templatesFlowSet, optionsTemplatesFlowSet, optionsDataFlowSet
 }
 
-// Convert a NetFlow datastructure to a FlowMessage protobuf
-// Does not put sampling rate
-// ProcessMessageIPFIXConfig processes an IPFIX packet using the config.
+// ProcessMessageIPFIXConfig converts IPFIX records and resolves their sampling rates.
 func ProcessMessageIPFIXConfig(packet *netflow.IPFIXPacket, ctx netflow.FlowContext, samplingRateStore samplingrate.Store, config ProtoProducerConfig) (flowMessageSet []producer.ProducerMessage, err error) {
 	dataFlowSet, _, _, optionDataFlowSet := SplitIPFIXSets(*packet)
 
@@ -734,14 +743,21 @@ func ProcessMessageIPFIXConfig(packet *netflow.IPFIXPacket, ctx netflow.FlowCont
 			}
 		}
 	}
-	for _, msg := range flowMessageSet {
-		fmsg, ok := msg.(*ProtoProducerMessage)
-		if !ok {
-			continue
+	selectors := netflow.IPFIXSelectorsFromOptions(optionDataFlowSet)
+	// SearchNetFlowDataSets produces one message per record in wire order.
+	index := 0
+	for _, set := range dataFlowSet {
+		for _, record := range set.Records {
+			fmsg := flowMessageSet[index].(*ProtoProducerMessage)
+			index++
+			rate := selectors.Rate(record.Values)
+			if rate == 0 {
+				rate = samplingRate
+			}
+			fmsg.SequenceNum = seqnum
+			fmsg.SamplingRate = uint64(rate)
+			fmsg.ObservationDomainId = obsDomainId
 		}
-		fmsg.SequenceNum = seqnum
-		fmsg.SamplingRate = uint64(samplingRate)
-		fmsg.ObservationDomainId = obsDomainId
 	}
 	return flowMessageSet, nil
 }

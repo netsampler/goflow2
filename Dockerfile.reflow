@@ -1,0 +1,31 @@
+ARG REFLOW_PROFILE=platform
+FROM scratch AS runtime-platform
+
+FROM debian:bookworm-20261123-slim AS runtime-pcap
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libpcap0.8 \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM runtime-${REFLOW_PROFILE}
+ARG PREBUILT_BINARY="reflow"
+ARG VERSION=""
+ARG CREATED=""
+ARG DESCRIPTION=""
+ARG NAME=""
+ARG MAINTAINER=""
+ARG URL=""
+ARG LICENSE=""
+ARG REV=""
+
+LABEL org.opencontainers.image.created="${CREATED}"
+LABEL org.opencontainers.image.authors="${MAINTAINER}"
+LABEL org.opencontainers.image.url="${URL}"
+LABEL org.opencontainers.image.title="${NAME}"
+LABEL org.opencontainers.image.version="${VERSION}"
+LABEL org.opencontainers.image.description="${DESCRIPTION}"
+LABEL org.opencontainers.image.licenses="${LICENSE}"
+LABEL org.opencontainers.image.revision="${REV}"
+
+COPY ${PREBUILT_BINARY} /reflow
+
+ENTRYPOINT ["/reflow"]

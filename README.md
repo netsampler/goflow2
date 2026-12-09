@@ -1,6 +1,7 @@
 # GoFlow2
 
-[![Build Status](https://github.com/netsampler/goflow2/workflows/Build/badge.svg)](https://github.com/netsampler/goflow2/actions?query=workflow%3ABuild)
+[![Main CI](https://github.com/netsampler/goflow2/actions/workflows/main.yml/badge.svg?branch=main)](https://github.com/netsampler/goflow2/actions/workflows/main.yml?query=branch%3Amain)
+[![ReFlow CI](https://github.com/netsampler/goflow2/actions/workflows/reflow.yml/badge.svg?branch=main)](https://github.com/netsampler/goflow2/actions/workflows/reflow.yml?query=branch%3Amain)
 [![Go Reference](https://pkg.go.dev/badge/github.com/netsampler/goflow2/v3.svg)](https://pkg.go.dev/github.com/netsampler/goflow2/v3)
 
 This application is a NetFlow/IPFIX/sFlow collector in Go.
@@ -17,6 +18,83 @@ This software is the entry point of a pipeline. The storage, transport, enrichme
 not provided.
 
 ![GoFlow2 System diagram](/graphics/diagram.png)
+
+## ReFlow
+
+ReFlow is an experimental binary for collecting, converting, and aggregating network
+traffic. For a first live packet capture, start with the
+[libpcap quick start](docs/reflow-capture.md#what-should-i-use). To collect IPFIX
+as JSON, build a portable binary:
+
+```bash
+CGO_ENABLED=0 go build -o reflow ./cmd/reflow
+./reflow -input udp::4739:flow -output json:stdout
+```
+
+The `flow` input detects IPFIX, NetFlow v5/v9, and sFlow v5. Repeat `-input` to
+listen on several sockets. With no flags, ReFlow listens on UDP ports 2055 and 6343
+and writes JSON to stdout.
+
+In another terminal, send an example flow to the collector above:
+
+```bash
+printf '%s\n' '{"src_addr":"192.0.2.1","dst_addr":"198.51.100.2","proto":17,"src_port":12345,"dst_port":53,"bytes":128,"packets":1}' |
+  ./reflow -input stream:-:json -output ipfix:udp:127.0.0.1:4739
+```
+
+JSON streams contain one object per line; `-` reads stdin. JSON input accepts both
+ReFlow JSON output and plain field objects. Use `-output json:stdout` to
+inspect events or `-output protobuf:file:flows.pb` to save protobuf.
+
+Aggregate packets from a capture into IPFIX flows, grouped by addresses, ports,
+protocol, and source ID:
+
+```bash
+./reflow -input stream:traffic.pcap:pcap -agg \
+  -output ipfix:udp:127.0.0.1:4739
+```
+
+`-agg` sums packet and byte counts, flushes idle flows after 10 seconds, and emits
+snapshots every 60 seconds. EOF or Ctrl-C flushes remaining flows. PCAPNG input is
+also supported. Live capture is selected through platform, libpcap, or DPDK
+build profiles. See the [release features and filename table](docs/reflow-capture.md#release-profiles-and-filenames)
+to choose a download, and the [capture guide](docs/reflow-capture.md) for
+configuration, firewall copies, and SONiC packet exports.
+
+Use `-list-options` for supported inputs, outputs, and aggregation settings. To
+customize a pipeline, add `-genconf > reflow.yaml` to a command, edit the generated
+YAML, then run `./reflow -config reflow.yaml`. An
+[interface options example](cmd/reflow/reflow-json-interface-options-to-ipfix.yaml)
+shows custom aggregation fields and IPFIX options export.
+
+### ReFlow metrics
+
+Set `OTEL_METRICS_EXPORTER=otlp` to export ReFlow metrics over OTLP/HTTP.
+The base endpoint gets `/v1/metrics` appended. Use `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`
+to set the full metrics URL. `OTEL_SERVICE_NAME` defaults to `reflow`, and
+`OTEL_METRIC_EXPORT_INTERVAL` defaults to 60000 milliseconds. ReFlow attempts a
+final export after draining on EOF or shutdown.
+
+```bash
+OTEL_METRICS_EXPORTER=otlp OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+  ./reflow -input udp::4739:flow -output json:stdout
+```
+
+Counters cover events accepted from sources, decoded events, emitted aggregate
+records, stage errors, successful sink writes and their encoded payload bytes,
+and capture losses reported by sources. `reflow.queue.depth` and
+`reflow.queue.capacity` report the occupancy and size of each pipeline queue.
+
+`reflow.stage.duration.sum` and `reflow.stage.duration.observations` report
+elapsed seconds and timed calls by stage and operation. Divide the increase in
+elapsed seconds by the increase in observations over a window for the mean
+duration. The CLI times about one in 16 calls and every flush. Set
+`-metrics-timing-every=1` to time every call or `-metrics-timing-every=0` to
+disable timing. Pipeline event and byte counters are independent of timing.
+
+Go embedders can opt in with `app.NewWithStats(cfg, app.StatsOptions{TimingEvery: 1})`
+and read `application.Stats()` during or after a run. The app package exposes
+plain Go types. The CLI owns OTLP export.
 
 ## Origins
 
@@ -154,7 +232,7 @@ To change the kafka compression type of the producer side configure the followin
 ```
 -transport.kafka.compression=gzip
 ```
-The list of codecs is available in the [Sarama documentation](https://pkg.go.dev/github.com/Shopify/sarama#CompressionCodec).
+The list of codecs is available in the [Sarama documentation](https://pkg.go.dev/github.com/IBM/sarama#CompressionCodec).
 
 
 By default, the collector will listen for IPFIX/NetFlow V9/NetFlow V5 on port 2055
@@ -236,6 +314,9 @@ The available pipelines are:
 * [Logstash+Elastic+Kibana](./compose/elk)
 
 ## Security notes and assumptions
+
+To report a suspected vulnerability, follow the [security policy](SECURITY.md).
+Please do not disclose vulnerability details in public issues or pull requests.
 
 By default, the buffer for UDP is 9000 bytes.
 Protections were added to avoid DOS on sFlow since the various length fields are 32 bits.
