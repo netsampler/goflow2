@@ -400,6 +400,10 @@ func DecodeMessageContext(ctx context.Context, payload *bytes.Buffer, templateKe
 
 		nextrelpos := int(fsheader.Length) - binary.Size(fsheader)
 		if nextrelpos < 0 {
+			// Some v9 exporters pad the datagram after the final FlowSet.
+			if version == 9 && fsheader == (FlowSetHeader{}) && bytes.Count(payload.Bytes(), []byte{0}) == payload.Len() {
+				break
+			}
 			return returnItem, fmt.Errorf("Error decoding packet: non-terminated stream")
 		}
 
