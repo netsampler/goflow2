@@ -427,14 +427,21 @@ func TestDecodeNetFlowV9IgnoresTrailingPadding(t *testing.T) {
 		0x00, 0x05, 0x00, 0x01, 0x00, 0x3d, 0x00, 0x01, 0x00, 0x59, 0x00, 0x01, 0x00, 0x30, 0x00, 0x02,
 		0x00, 0xea, 0x00, 0x04, 0x00, 0xeb, 0x00, 0x04,
 	}
-	packet = append(packet, 0x00)
+	for _, padding := range []int{1, 8} {
+		var decNfv9 NFv9Packet
+		err := DecodeMessageVersion(bytes.NewBuffer(append(packet, make([]byte, padding)...)), templates, &decNfv9, nil)
+		if assert.NoError(t, err) && assert.Len(t, decNfv9.FlowSets, 1) {
+			assert.Equal(t, uint16(23), decNfv9.Count)
+			template := decNfv9.FlowSets[0].(TemplateFlowSet)
+			assert.Equal(t, FlowSetHeader{Id: 0, Length: 100}, template.FlowSetHeader)
+			assert.Len(t, template.Records, 1)
+		}
+	}
+}
 
-	buf := bytes.NewBuffer(packet)
-	var decNfv9 NFv9Packet
-	err := DecodeMessageVersion(buf, templates, &decNfv9, nil)
-	assert.NoError(t, err)
-	assert.Len(t, decNfv9.FlowSets, 1)
-	assert.Equal(t, uint16(23), decNfv9.Count)
-	assert.Equal(t, FlowSetHeader{Id: 0, Length: 100}, decNfv9.FlowSets[0].(TemplateFlowSet).FlowSetHeader)
-	assert.Len(t, decNfv9.FlowSets[0].(TemplateFlowSet).Records, 1)
+func TestDecodePaddingDoesNotHideInvalidFlowSets(t *testing.T) {
+	_, err := DecodeMessageCommon(bytes.NewBuffer([]byte{0, 0, 0, 0, 1}), nil, 0, 1, 9)
+	assert.Error(t, err)
+	_, err = DecodeMessageCommon(bytes.NewBuffer([]byte{0, 0, 0, 0}), nil, 0, 4, 10)
+	assert.Error(t, err)
 }
