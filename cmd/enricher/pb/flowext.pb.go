@@ -162,10 +162,8 @@ func (FlowMessageExt_LayerStack) EnumDescriptor() ([]byte, []int) {
 	return file_cmd_enricher_pb_flowext_proto_rawDescGZIP(), []int{0, 1}
 }
 
-// FlowMessageExt extends the goflow2 FlowMessage (pb/flow.proto) with
-// enrichment fields. The fields below 1000 must stay identical to
-// pb/flow.proto, as the enricher decodes the binary messages of goflow2
-// with this definition.
+// FlowMessageExt extends the core FlowMessage with the mapped VRF and
+// direction fields and the GeoIP enrichment fields.
 type FlowMessageExt struct {
 	state          protoimpl.MessageState  `protogen:"open.v1"`
 	Type           FlowMessageExt_FlowType `protobuf:"varint,1,opt,name=type,proto3,enum=flowpb.FlowMessageExt_FlowType" json:"type,omitempty"`
@@ -235,6 +233,11 @@ type FlowMessageExt struct {
 	LayerSize                  []uint32                    `protobuf:"varint,104,rep,packed,name=layer_size,json=layerSize,proto3" json:"layer_size,omitempty"`
 	Ipv6RoutingHeaderAddresses [][]byte                    `protobuf:"bytes,105,rep,name=ipv6_routing_header_addresses,json=ipv6RoutingHeaderAddresses,proto3" json:"ipv6_routing_header_addresses,omitempty"` // SRv6
 	Ipv6RoutingHeaderSegLeft   uint32                      `protobuf:"varint,106,opt,name=ipv6_routing_header_seg_left,json=ipv6RoutingHeaderSegLeft,proto3" json:"ipv6_routing_header_seg_left,omitempty"`    // SRv6
+	// Wire tags emitted by cmd/goflow2/mapping.yaml.
+	IngressVrfId    uint32 `protobuf:"varint,39,opt,name=ingress_vrf_id,json=ingressVrfId,proto3" json:"ingress_vrf_id,omitempty"`
+	EgressVrfId     uint32 `protobuf:"varint,40,opt,name=egress_vrf_id,json=egressVrfId,proto3" json:"egress_vrf_id,omitempty"`
+	BiFlowDirection uint32 `protobuf:"varint,41,opt,name=bi_flow_direction,json=biFlowDirection,proto3" json:"bi_flow_direction,omitempty"`
+	FlowDirection   uint32 `protobuf:"varint,42,opt,name=flow_direction,json=flowDirection,proto3" json:"flow_direction,omitempty"`
 	// Enrichment fields (not in pb/flow.proto)
 	SrcCountry    string `protobuf:"bytes,1000,opt,name=src_country,json=srcCountry,proto3" json:"src_country,omitempty"`
 	DstCountry    string `protobuf:"bytes,1001,opt,name=dst_country,json=dstCountry,proto3" json:"dst_country,omitempty"`
@@ -622,6 +625,34 @@ func (x *FlowMessageExt) GetIpv6RoutingHeaderSegLeft() uint32 {
 	return 0
 }
 
+func (x *FlowMessageExt) GetIngressVrfId() uint32 {
+	if x != nil {
+		return x.IngressVrfId
+	}
+	return 0
+}
+
+func (x *FlowMessageExt) GetEgressVrfId() uint32 {
+	if x != nil {
+		return x.EgressVrfId
+	}
+	return 0
+}
+
+func (x *FlowMessageExt) GetBiFlowDirection() uint32 {
+	if x != nil {
+		return x.BiFlowDirection
+	}
+	return 0
+}
+
+func (x *FlowMessageExt) GetFlowDirection() uint32 {
+	if x != nil {
+		return x.FlowDirection
+	}
+	return 0
+}
+
 func (x *FlowMessageExt) GetSrcCountry() string {
 	if x != nil {
 		return x.SrcCountry
@@ -640,7 +671,7 @@ var File_cmd_enricher_pb_flowext_proto protoreflect.FileDescriptor
 
 const file_cmd_enricher_pb_flowext_proto_rawDesc = "" +
 	"\n" +
-	"\x1dcmd/enricher/pb/flowext.proto\x12\x06flowpb\"\xeb\x0f\n" +
+	"\x1dcmd/enricher/pb/flowext.proto\x12\x06flowpb\"\x88\x11\n" +
 	"\x0eFlowMessageExt\x123\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x1f.flowpb.FlowMessageExt.FlowTypeR\x04type\x12(\n" +
 	"\x10time_received_ns\x18n \x01(\x04R\x0etimeReceivedNs\x12!\n" +
@@ -697,7 +728,11 @@ const file_cmd_enricher_pb_flowext_proto_rawDesc = "" +
 	"\n" +
 	"layer_size\x18h \x03(\rR\tlayerSize\x12A\n" +
 	"\x1dipv6_routing_header_addresses\x18i \x03(\fR\x1aipv6RoutingHeaderAddresses\x12>\n" +
-	"\x1cipv6_routing_header_seg_left\x18j \x01(\rR\x18ipv6RoutingHeaderSegLeft\x12 \n" +
+	"\x1cipv6_routing_header_seg_left\x18j \x01(\rR\x18ipv6RoutingHeaderSegLeft\x12$\n" +
+	"\x0eingress_vrf_id\x18' \x01(\rR\fingressVrfId\x12\"\n" +
+	"\regress_vrf_id\x18( \x01(\rR\vegressVrfId\x12*\n" +
+	"\x11bi_flow_direction\x18) \x01(\rR\x0fbiFlowDirection\x12%\n" +
+	"\x0eflow_direction\x18* \x01(\rR\rflowDirection\x12 \n" +
 	"\vsrc_country\x18\xe8\a \x01(\tR\n" +
 	"srcCountry\x12 \n" +
 	"\vdst_country\x18\xe9\a \x01(\tR\n" +
