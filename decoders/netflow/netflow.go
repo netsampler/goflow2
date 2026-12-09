@@ -309,6 +309,10 @@ func DecodeMessageCommon(payload *bytes.Buffer, templates NetFlowTemplateSystem,
 	startSize := payload.Len()
 	headerSize := binary.Size(FlowSetHeader{})
 	for i := 0; payload.Len() >= headerSize && (version == 9 || uint16(read) < size); i++ {
+		// Some v9 exporters zero-pad the datagram after its last FlowSet.
+		if tail := payload.Bytes(); version == 9 && binary.BigEndian.Uint32(tail) == 0 && bytes.Count(tail, []byte{0}) == len(tail) {
+			break
+		}
 		if flowSet, lerr := DecodeMessageCommonFlowSet(payload, templates, obsDomainId, version); lerr != nil && !errors.Is(lerr, ErrorTemplateNotFound) {
 			return flowSets, lerr
 		} else {
