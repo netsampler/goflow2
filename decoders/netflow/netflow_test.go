@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type testTemplateStore struct {
@@ -502,42 +503,24 @@ func TestDecodeNetFlowV9IgnoresTrailingPadding(t *testing.T) {
 		0x00, 0x05, 0x00, 0x01, 0x00, 0x3d, 0x00, 0x01, 0x00, 0x59, 0x00, 0x01, 0x00, 0x30, 0x00, 0x02,
 		0x00, 0xea, 0x00, 0x04, 0x00, 0xeb, 0x00, 0x04,
 	}
-	packet = append(packet, 0x00)
-
-	buf := bytes.NewBuffer(packet)
-	var decNfv9 NFv9Packet
-	err := DecodeMessageVersion(buf, store, ctx, &decNfv9, nil)
-	assert.NoError(t, err)
-	assert.Len(t, decNfv9.FlowSets, 1)
-	assert.Equal(t, uint16(23), decNfv9.Count)
-	assert.Equal(t, FlowSetHeader{Id: 0, Length: 100}, decNfv9.FlowSets[0].(TemplateFlowSet).FlowSetHeader)
-	assert.Len(t, decNfv9.FlowSets[0].(TemplateFlowSet).Records, 1)
+	for _, n := range []int{1, 8} {
+		var decNfv9 NFv9Packet
+		buf := bytes.NewBuffer(append(packet, make([]byte, n)...))
+		require.NoError(t, DecodeMessageVersion(buf, store, ctx, &decNfv9, nil))
+		require.Len(t, decNfv9.FlowSets, 1)
+		assert.Equal(t, uint16(23), decNfv9.Count)
+		template := decNfv9.FlowSets[0].(TemplateFlowSet)
+		assert.Equal(t, FlowSetHeader{Id: 0, Length: 100}, template.FlowSetHeader)
+		assert.Len(t, template.Records, 1)
+	}
 }
 
-func TestDecodeNetFlowV9IgnoresZeroPaddedFlowSetHeader(t *testing.T) {
-	store := newTestTemplateStore()
-	ctx := FlowContext{RouterKey: "router1"}
+func TestFlowSetPaddingScope(t *testing.T) {
+	// A zero header followed by nonzero data is not v9 padding.
+	_, err := DecodeMessageCommon(bytes.NewBuffer([]byte{0, 0, 0, 0, 1}), nil, FlowContext{}, 0, 0, 9)
+	assert.Error(t, err)
 
-	packet := []byte{
-		0x00, 0x09, 0x00, 0x17, 0xb3, 0xbf, 0xf6, 0x83, 0x61, 0x8a, 0xa3, 0xa8, 0x32, 0x01, 0xee, 0x98,
-		0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x64, 0x01, 0x04, 0x00, 0x17, 0x00, 0x02, 0x00, 0x04,
-		0x00, 0x01, 0x00, 0x04, 0x00, 0x08, 0x00, 0x04, 0x00, 0x0c, 0x00, 0x04, 0x00, 0x0a, 0x00, 0x04,
-		0x00, 0x0e, 0x00, 0x04, 0x00, 0x15, 0x00, 0x04, 0x00, 0x16, 0x00, 0x04, 0x00, 0x07, 0x00, 0x02,
-		0x00, 0x0b, 0x00, 0x02, 0x00, 0x10, 0x00, 0x04, 0x00, 0x11, 0x00, 0x04, 0x00, 0x12, 0x00, 0x04,
-		0x00, 0x09, 0x00, 0x01, 0x00, 0x0d, 0x00, 0x01, 0x00, 0x04, 0x00, 0x01, 0x00, 0x06, 0x00, 0x01,
-		0x00, 0x05, 0x00, 0x01, 0x00, 0x3d, 0x00, 0x01, 0x00, 0x59, 0x00, 0x01, 0x00, 0x30, 0x00, 0x02,
-		0x00, 0xea, 0x00, 0x04, 0x00, 0xeb, 0x00, 0x04,
-	}
-	// A full zero-filled FlowSetHeader{Id: 0, Length: 0} worth of trailing
-	// padding -- some exporters (observed: Cisco ACI/APIC) zero-pad NetFlow
-	// v9 datagrams by 4+ bytes, which previously decoded as a bogus FlowSet
-	// and failed with "negative length".
-	packet = append(packet, 0x00, 0x00, 0x00, 0x00)
-
-	buf := bytes.NewBuffer(packet)
-	var decNfv9 NFv9Packet
-	err := DecodeMessageVersion(buf, store, ctx, &decNfv9, nil)
-	assert.NoError(t, err)
-	assert.Len(t, decNfv9.FlowSets, 1)
-	assert.Equal(t, FlowSetHeader{Id: 0, Length: 100}, decNfv9.FlowSets[0].(TemplateFlowSet).FlowSetHeader)
+	// IPFIX must still parse every Set inside its declared message length.
+	_, err = DecodeMessageCommon(bytes.NewBuffer(make([]byte, 4)), nil, FlowContext{}, 0, 4, 10)
+	assert.Error(t, err)
 }
