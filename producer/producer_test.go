@@ -1,6 +1,7 @@
 package producer
 
 import (
+	"encoding/binary"
 	"testing"
 
 	"github.com/netsampler/goflow2/decoders/netflow"
@@ -37,6 +38,36 @@ func TestProcessMessageNetFlow(t *testing.T) {
 	}
 	_, err = ProcessMessageNetFlow(pktipfix, testsr)
 	assert.Nil(t, err)
+}
+
+func TestNetFlowCounterPrecedence(t *testing.T) {
+	field := func(id uint16, value uint32) netflow.DataField {
+		return netflow.DataField{Type: id, Value: binary.BigEndian.AppendUint32(nil, value)}
+	}
+	inBytes := field(netflow.NFV9_FIELD_IN_BYTES, 4774)
+	inPackets := field(netflow.NFV9_FIELD_IN_PKTS, 7)
+	outBytes := field(netflow.NFV9_FIELD_OUT_BYTES, 9000)
+	outPackets := field(netflow.NFV9_FIELD_OUT_PKTS, 12)
+	zeroOutBytes := field(netflow.NFV9_FIELD_OUT_BYTES, 0)
+	zeroOutPackets := field(netflow.NFV9_FIELD_OUT_PKTS, 0)
+
+	for _, tc := range []struct {
+		name           string
+		version        uint16
+		fields         []netflow.DataField
+		bytes, packets uint64
+	}{
+		{"v9 ng_netflow", 9, []netflow.DataField{inPackets, inBytes, zeroOutPackets, zeroOutBytes}, 4774, 7},
+		{"v9 active OUT before IN", 9, []netflow.DataField{outBytes, zeroOutPackets, inBytes, inPackets}, 9000, 0},
+		{"v9 only OUT packets", 9, []netflow.DataField{outPackets, inBytes, inPackets}, 4774, 12},
+		{"IPFIX zero post counters", 10, []netflow.DataField{inBytes, inPackets, zeroOutBytes, zeroOutPackets}, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := ConvertNetFlowDataSet(tc.version, 0, 0, tc.fields, nil, nil)
+			assert.Equal(t, tc.bytes, msg.Bytes)
+			assert.Equal(t, tc.packets, msg.Packets)
+		})
+	}
 }
 
 func TestProcessMessageSFlow(t *testing.T) {

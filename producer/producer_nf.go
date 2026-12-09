@@ -261,6 +261,8 @@ func addrReplaceCheck(dstAddr *[]byte, v []byte, eType *uint32, ipv6 bool) {
 func ConvertNetFlowDataSet(version uint16, baseTime uint32, uptime uint32, record []netflow.DataField, mapperNetFlow *NetFlowMapper, mapperSFlow *SFlowMapper) *flowmessage.FlowMessage {
 	flowMessage := &flowmessage.FlowMessage{}
 	var time uint64
+	var outBytes, outPackets uint64
+	var hasOutBytes, hasOutPackets bool
 
 	if version == 9 {
 		flowMessage.Type = flowmessage.FlowMessage_NETFLOW_V9
@@ -293,9 +295,17 @@ func ConvertNetFlowDataSet(version uint16, baseTime uint32, uptime uint32, recor
 		case netflow.NFV9_FIELD_IN_PKTS:
 			DecodeUNumber(v, &(flowMessage.Packets))
 		case netflow.NFV9_FIELD_OUT_BYTES:
-			DecodeUNumber(v, &(flowMessage.Bytes))
+			if version != 9 {
+				_ = DecodeUNumber(v, &flowMessage.Bytes)
+			} else if DecodeUNumber(v, &outBytes) == nil {
+				hasOutBytes = true
+			}
 		case netflow.NFV9_FIELD_OUT_PKTS:
-			DecodeUNumber(v, &(flowMessage.Packets))
+			if version != 9 {
+				_ = DecodeUNumber(v, &flowMessage.Packets)
+			} else if DecodeUNumber(v, &outPackets) == nil {
+				hasOutPackets = true
+			}
 
 		// L4
 		case netflow.NFV9_FIELD_L4_SRC_PORT:
@@ -520,6 +530,17 @@ func ConvertNetFlowDataSet(version uint16, baseTime uint32, uptime uint32, recor
 			}
 		}
 
+	}
+
+	// Some v9 exporters send zero OUT counters alongside valid IN counters.
+	// Prefer the reported OUT fields together when either shows traffic.
+	if outBytes != 0 || outPackets != 0 {
+		if hasOutBytes {
+			flowMessage.Bytes = outBytes
+		}
+		if hasOutPackets {
+			flowMessage.Packets = outPackets
+		}
 	}
 
 	return flowMessage
