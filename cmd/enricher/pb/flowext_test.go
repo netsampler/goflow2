@@ -3,6 +3,7 @@ package flowpb
 import (
 	"testing"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
@@ -29,13 +30,6 @@ func TestFlowMessageExtMatchesFlowMessage(t *testing.T) {
 				want.Cardinality(), want.Kind(), want.Name())
 		}
 	}
-
-	for i := 0; i < ext.Len(); i++ {
-		f := ext.Get(i)
-		if f.Number() < 1000 && core.ByNumber(f.Number()) == nil {
-			t.Errorf("field %d (%s) of FlowMessageExt is not in FlowMessage", f.Number(), f.Name())
-		}
-	}
 }
 
 func TestFlowMessageExtDecodesFlowMessage(t *testing.T) {
@@ -56,6 +50,12 @@ func TestFlowMessageExtDecodesFlowMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The collector's example mapping writes these fields in addition to the core message.
+	for number, value := range map[protowire.Number]uint64{39: 101, 40: 202, 41: 2, 42: 1} {
+		b = protowire.AppendTag(b, number, protowire.VarintType)
+		b = protowire.AppendVarint(b, value)
+	}
+
 	var out FlowMessageExt
 	if err := proto.Unmarshal(b, &out); err != nil {
 		t.Fatal(err)
@@ -74,6 +74,10 @@ func TestFlowMessageExtDecodesFlowMessage(t *testing.T) {
 	check("time_flow_start_ns", out.TimeFlowStartNs, in.TimeFlowStartNs)
 	check("time_flow_end_ns", out.TimeFlowEndNs, in.TimeFlowEndNs)
 	check("ip_flags", out.IpFlags, in.IpFlags)
+	check("ingress_vrf_id", out.IngressVrfId, uint32(101))
+	check("egress_vrf_id", out.EgressVrfId, uint32(202))
+	check("bi_flow_direction", out.BiFlowDirection, uint32(2))
+	check("flow_direction", out.FlowDirection, uint32(1))
 	check("tcp_flags", out.TcpFlags, in.TcpFlags)
 	check("mpls_label", len(out.MplsLabel), len(in.MplsLabel))
 	check("layer_stack", len(out.LayerStack), len(in.LayerStack))
