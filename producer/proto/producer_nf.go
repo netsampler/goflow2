@@ -306,6 +306,8 @@ func ConvertNetFlowDataSet(flowMessage *ProtoProducerMessage, version uint16, ba
 		flowMessage.Type = flowmessage.FlowMessage_IPFIX
 	}
 
+	var outBytes, outPackets uint64
+	var hasOutBytes, hasOutPackets bool
 	for i := range record {
 		df := record[i]
 
@@ -339,11 +341,21 @@ func ConvertNetFlowDataSet(flowMessage *ProtoProducerMessage, version uint16, ba
 				return err
 			}
 		case netflow.NFV9_FIELD_OUT_BYTES:
-			if err := DecodeUNumber(v, &(flowMessage.Bytes)); err != nil {
+			dst := &flowMessage.Bytes
+			if version == 9 {
+				dst = &outBytes
+				hasOutBytes = true
+			}
+			if err := DecodeUNumber(v, dst); err != nil {
 				return err
 			}
 		case netflow.NFV9_FIELD_OUT_PKTS:
-			if err := DecodeUNumber(v, &(flowMessage.Packets)); err != nil {
+			dst := &flowMessage.Packets
+			if version == 9 {
+				dst = &outPackets
+				hasOutPackets = true
+			}
+			if err := DecodeUNumber(v, dst); err != nil {
 				return err
 			}
 
@@ -660,6 +672,16 @@ func ConvertNetFlowDataSet(flowMessage *ProtoProducerMessage, version uint16, ba
 			}
 		}
 
+	}
+	// Some v9 exporters include unused OUT counters alongside active IN counters.
+	// Select the OUT pair only when it reports traffic, regardless of template order.
+	if outBytes != 0 || outPackets != 0 {
+		if hasOutBytes {
+			flowMessage.Bytes = outBytes
+		}
+		if hasOutPackets {
+			flowMessage.Packets = outPackets
+		}
 	}
 	return nil
 }
