@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type testTemplateStore struct {
@@ -502,14 +503,24 @@ func TestDecodeNetFlowV9IgnoresTrailingPadding(t *testing.T) {
 		0x00, 0x05, 0x00, 0x01, 0x00, 0x3d, 0x00, 0x01, 0x00, 0x59, 0x00, 0x01, 0x00, 0x30, 0x00, 0x02,
 		0x00, 0xea, 0x00, 0x04, 0x00, 0xeb, 0x00, 0x04,
 	}
-	packet = append(packet, 0x00)
+	for _, n := range []int{1, 8} {
+		var decNfv9 NFv9Packet
+		buf := bytes.NewBuffer(append(packet, make([]byte, n)...))
+		require.NoError(t, DecodeMessageVersion(buf, store, ctx, &decNfv9, nil))
+		require.Len(t, decNfv9.FlowSets, 1)
+		assert.Equal(t, uint16(23), decNfv9.Count)
+		template := decNfv9.FlowSets[0].(TemplateFlowSet)
+		assert.Equal(t, FlowSetHeader{Id: 0, Length: 100}, template.FlowSetHeader)
+		assert.Len(t, template.Records, 1)
+	}
+}
 
-	buf := bytes.NewBuffer(packet)
-	var decNfv9 NFv9Packet
-	err := DecodeMessageVersion(buf, store, ctx, &decNfv9, nil)
-	assert.NoError(t, err)
-	assert.Len(t, decNfv9.FlowSets, 1)
-	assert.Equal(t, uint16(23), decNfv9.Count)
-	assert.Equal(t, FlowSetHeader{Id: 0, Length: 100}, decNfv9.FlowSets[0].(TemplateFlowSet).FlowSetHeader)
-	assert.Len(t, decNfv9.FlowSets[0].(TemplateFlowSet).Records, 1)
+func TestFlowSetPaddingScope(t *testing.T) {
+	// A zero header followed by nonzero data is not v9 padding.
+	_, err := DecodeMessageCommon(bytes.NewBuffer([]byte{0, 0, 0, 0, 1}), nil, FlowContext{}, 0, 0, 9)
+	assert.Error(t, err)
+
+	// IPFIX must still parse every Set inside its declared message length.
+	_, err = DecodeMessageCommon(bytes.NewBuffer(make([]byte, 4)), nil, FlowContext{}, 0, 4, 10)
+	assert.Error(t, err)
 }
