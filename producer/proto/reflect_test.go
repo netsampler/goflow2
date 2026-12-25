@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func TestGetBytes(t *testing.T) {
@@ -77,4 +78,20 @@ func BenchmarkGetBytes(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		GetBytes(d, 2, 10, false)
 	}
+}
+
+func TestMapCustomDeduplicatesUnknownFields(t *testing.T) {
+	message := &ProtoProducerMessage{}
+	cfg := &MapConfigBase{
+		ProtoIndex: 42,
+		ProtoType:  ProtoString,
+	}
+
+	assert.NoError(t, MapCustom(message, []byte("first"), cfg))
+	assert.NoError(t, MapCustom(message, []byte("second"), cfg))
+
+	unknown := message.ProtoReflect().GetUnknown()
+	num, _, length := protowire.ConsumeField(unknown)
+	assert.Equal(t, protowire.Number(42), num)
+	assert.Equal(t, len(unknown), length)
 }

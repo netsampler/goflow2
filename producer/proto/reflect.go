@@ -204,7 +204,7 @@ func MapCustom(flowMessage *ProtoProducerMessage, v []byte, cfg MappableField) e
 				offset += length
 				if int32(num) == cfg.GetProtoIndex() {
 					// only one allowed
-					break
+					return nil
 				}
 			}
 		}
