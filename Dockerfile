@@ -15,7 +15,7 @@ COPY ${PREBUILT_BINARY} /build/goflow2
 
 FROM ${BIN_SOURCE} AS binstage
 
-FROM alpine:3.25.0
+FROM alpine:3.25.1
 ARG src_dir
 ARG VERSION=""
 ARG CREATED=""
