@@ -179,7 +179,7 @@ type NetFlowMapper struct {
 
 func (m *NetFlowMapper) Map(field netflow.DataField) (MappableField, bool) {
 	if m == nil {
-		return &DataMap{}, false
+		return nil, false
 	}
 	mapped, found := m.data[fmt.Sprintf("%v-%d-%d", field.PenProvided, field.Pen, field.Type)]
 	return mapped, found
@@ -277,6 +277,9 @@ func (c *DataMapLayer) IsEncapsulated() bool {
 }
 
 func mapFieldsSFlow(fields []SFlowMapField) *SFlowMapper {
+	if len(fields) == 0 {
+		return nil
+	}
 	ret := make(map[string][]*DataMapLayer)
 	for _, field := range fields {
 		retLayerEntry := &DataMapLayer{
@@ -308,6 +311,9 @@ func mapPortsSFlow(ports []SFlowProtocolParse) (ParserEnvironment, error) {
 }
 
 func mapFieldsNetFlow(fields []NetFlowMapField) *NetFlowMapper {
+	if len(fields) == 0 {
+		return nil
+	}
 	ret := make(map[string]*DataMap)
 	for _, field := range fields {
 		dm := &DataMap{}
@@ -481,10 +487,12 @@ func mapConfig(cfg *ProducerConfig) (*producerConfigMapped, error) {
 		newCfg.IPFIX = mapFieldsNetFlow(cfg.IPFIX.Mapping)
 		newCfg.NetFlowV9 = mapFieldsNetFlow(cfg.NetFlowV9.Mapping)
 		newCfg.SFlow = mapFieldsSFlow(cfg.SFlow.Mapping)
-		var err error
-		newCfg.SFlow.parserEnvironment, err = mapPortsSFlow(cfg.SFlow.Ports)
-		if err != nil {
-			return nil, fmt.Errorf("map sflow ports: %w", err)
+		if newCfg.SFlow != nil {
+			var err error
+			newCfg.SFlow.parserEnvironment, err = mapPortsSFlow(cfg.SFlow.Ports)
+			if err != nil {
+				return nil, fmt.Errorf("map sflow ports: %w", err)
+			}
 		}
 	}
 	var err error
