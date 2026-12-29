@@ -521,21 +521,20 @@ func TestProcessPacketMappingGeneve(t *testing.T) {
 
 		"01018cf7000627c4" // icmp
 
-	data, _ := hex.DecodeString(dataStr)
+	data, err := hex.DecodeString(dataStr)
+	require.NoError(t, err)
+
+	config := ProducerConfig{SFlow: SFlowProducerConfig{
+		Ports: []SFlowProtocolParse{{Proto: "udp", Dir: PortDirBoth, Port: 6081, Parser: "geneve"}},
+	}}
+	compiled, err := config.Compile()
+	require.NoError(t, err)
+
 	var flowMessage ProtoProducerMessage
-
-	pe := NewBaseParserEnvironment()
-
-	gp, ok := pe.GetParser("geneve")
-	require.True(t, ok)
-
-	require.NoError(t, pe.RegisterPort("udp", PortDirBoth, 6081, gp))
-
-	err := ParsePacket(&flowMessage, data, nil, pe)
-	assert.NoError(t, err)
+	require.NoError(t, compiled.GetPacketMapper().ParsePacket(&flowMessage, data))
 
 	layers := []uint32{0, 1, 4, 12, 0, 1, 7}
-	assert.Equal(t, len(layers), len(flowMessage.LayerStack))
+	require.Len(t, flowMessage.LayerStack, len(layers))
 
 	for i, layer := range layers {
 		assert.Equal(t, layer, uint32(flowMessage.LayerStack[i]))
