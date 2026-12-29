@@ -213,9 +213,13 @@ func (m *SFlowMapper) Map(layer string) MapLayerIterator {
 
 func (m *SFlowMapper) ParsePacket(flowMessage ProtoProducerMessageIf, data []byte) (err error) {
 	if m == nil {
-		return ParsePacket(flowMessage, data, m, DefaultEnvironment)
+		return ParsePacket(flowMessage, data, nil, DefaultEnvironment)
 	}
-	return ParsePacket(flowMessage, data, m, m.parserEnvironment)
+	var mapper PacketLayerMapper
+	if len(m.data) > 0 {
+		mapper = m
+	}
+	return ParsePacket(flowMessage, data, mapper, m.parserEnvironment)
 }
 
 // Structure to help the MapCustom functions
@@ -277,9 +281,6 @@ func (c *DataMapLayer) IsEncapsulated() bool {
 }
 
 func mapFieldsSFlow(fields []SFlowMapField) *SFlowMapper {
-	if len(fields) == 0 {
-		return nil
-	}
 	ret := make(map[string][]*DataMapLayer)
 	for _, field := range fields {
 		retLayerEntry := &DataMapLayer{
@@ -487,12 +488,10 @@ func mapConfig(cfg *ProducerConfig) (*producerConfigMapped, error) {
 		newCfg.IPFIX = mapFieldsNetFlow(cfg.IPFIX.Mapping)
 		newCfg.NetFlowV9 = mapFieldsNetFlow(cfg.NetFlowV9.Mapping)
 		newCfg.SFlow = mapFieldsSFlow(cfg.SFlow.Mapping)
-		if newCfg.SFlow != nil {
-			var err error
-			newCfg.SFlow.parserEnvironment, err = mapPortsSFlow(cfg.SFlow.Ports)
-			if err != nil {
-				return nil, fmt.Errorf("map sflow ports: %w", err)
-			}
+		var err error
+		newCfg.SFlow.parserEnvironment, err = mapPortsSFlow(cfg.SFlow.Ports)
+		if err != nil {
+			return nil, fmt.Errorf("map sflow ports: %w", err)
 		}
 	}
 	var err error
