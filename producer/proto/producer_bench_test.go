@@ -15,6 +15,28 @@ func (m benchTemplateMapper) Map(_ netflow.DataField) (MappableField, bool) {
 	return m.field, true
 }
 
+func BenchmarkEmptyMappingIPFIX(b *testing.B) {
+	var cfgProducer *ProducerConfig
+	cfgm, err := cfgProducer.Compile()
+	if err != nil {
+		b.Fatal(err)
+	}
+	mapper := cfgm.GetIPFIXMapper()
+	df := netflow.DataField{
+		Type:  8,
+		Value: []byte{0x00, 0x00, 0x00, 0x01},
+	}
+	msg := &ProtoProducerMessage{}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := MapCustomNetFlow(msg, df, mapper); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkCustomMappingIPFIX(b *testing.B) {
 	const benchFieldType uint16 = 9999
 	df := netflow.DataField{
