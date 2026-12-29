@@ -81,8 +81,12 @@ func NetFlowPopulate(dataFields []netflow.DataField, typeId uint16, addr interfa
 	exists, value := NetFlowLookFor(dataFields, typeId)
 	if exists && value != nil {
 		valueBytes, ok := value.([]byte)
-		valueReader := bytes.NewBuffer(valueBytes)
 		if ok {
+			// Sampling options can encode a uint32 in fewer than four bytes.
+			if dst, ok := addr.(*uint32); ok && len(valueBytes) > 0 && len(valueBytes) < 4 {
+				return DecodeUNumber(valueBytes, dst) == nil
+			}
+			valueReader := bytes.NewBuffer(valueBytes)
 			switch addrt := addr.(type) {
 			case *(net.IP):
 				*addrt = valueBytes
