@@ -4,12 +4,14 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"github.com/netsampler/goflow2/transport"
 	"io"
 	"os"
 	"os/signal"
 	"sync"
 	"syscall"
+
+	"github.com/netsampler/goflow2/transport"
+	log "github.com/sirupsen/logrus"
 )
 
 type FileDriver struct {
@@ -17,8 +19,8 @@ type FileDriver struct {
 	lineSeparator   string
 	w               io.Writer
 	file            *os.File
-	lock            *sync.RWMutex
-	q               chan bool
+	lock            *sync.Mutex
+	reloadCh        chan os.Signal
 }
 
 func (d *FileDriver) Prepare() error {
@@ -38,64 +40,70 @@ func (d *FileDriver) openFile() error {
 	return err
 }
 
-func (d *FileDriver) Init(context.Context) error {
-	d.q = make(chan bool, 1)
+// reopen opens a new file at the configured path, then closes the previous
+// one. When the open fails, the previous file stays in use.
+func (d *FileDriver) reopen(reloadCh <-chan os.Signal) error {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	// A stopped watcher may still have a queued signal.
+	if d.reloadCh != reloadCh {
+		return nil
+	}
+	old := d.file
+	if err := d.openFile(); err != nil {
+		return err
+	}
+	return old.Close()
+}
 
+func (d *FileDriver) Init(context.Context) error {
+	d.lock.Lock()
+	defer d.lock.Unlock()
 	if d.fileDestination == "" {
 		d.w = os.Stdout
-	} else {
-		var err error
-
-		d.lock.Lock()
-		err = d.openFile()
-		d.lock.Unlock()
-		if err != nil {
-			return err
-		}
-
-		c := make(chan os.Signal, 1)
-		signal.Notify(c, syscall.SIGHUP)
-		go func() {
-			for {
-				select {
-				case <-c:
-					d.lock.Lock()
-					d.file.Close()
-					d.openFile()
-					d.lock.Unlock()
-					// if there is an error, keeps using the old file
-				case <-d.q:
-					return
-				}
-			}
-		}()
-
+		return nil
 	}
+	if err := d.openFile(); err != nil {
+		return err
+	}
+
+	reloadCh := make(chan os.Signal, 1)
+	d.reloadCh = reloadCh
+	signal.Notify(reloadCh, syscall.SIGHUP)
+	go func() {
+		for range reloadCh {
+			if err := d.reopen(reloadCh); err != nil {
+				log.Errorf("error reopening file: %v", err)
+			}
+		}
+	}()
 	return nil
 }
 
+// Send writes a message and separator. The lock covers the write, so a
+// message is never split by a concurrent Send or by a reopen on SIGHUP.
 func (d *FileDriver) Send(key, data []byte) error {
-	d.lock.RLock()
-	w := d.w
-	d.lock.RUnlock()
-	_, err := fmt.Fprint(w, string(data)+d.lineSeparator)
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	_, err := fmt.Fprint(d.w, string(data)+d.lineSeparator)
 	return err
 }
 
 func (d *FileDriver) Close(context.Context) error {
-	if d.fileDestination != "" {
-		d.lock.Lock()
-		d.file.Close()
-		d.lock.Unlock()
-		signal.Ignore(syscall.SIGHUP)
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	if reloadCh := d.reloadCh; reloadCh != nil {
+		d.reloadCh = nil
+		signal.Stop(reloadCh)
+		close(reloadCh)
+		return d.file.Close()
 	}
-	close(d.q)
 	return nil
 }
 
 func init() {
 	d := &FileDriver{
-		lock: &sync.RWMutex{},
+		lock: &sync.Mutex{},
 	}
 	transport.RegisterTransportDriver("file", d)
 }
