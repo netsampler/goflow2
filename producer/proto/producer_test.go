@@ -11,6 +11,21 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestSamplingRateFieldWidth(t *testing.T) {
+	for _, value := range [][]byte{{0, 100}, {0, 0, 0, 100}} {
+		field := netflow.DataField{Type: netflow.NFV9_FIELD_FLOW_SAMPLER_RANDOM_INTERVAL, Value: value}
+		record := netflow.OptionsDataRecord{OptionsValues: []netflow.DataField{field}}
+		options := netflow.OptionsDataFlowSet{Records: []netflow.OptionsDataRecord{record}}
+		rate, found, err := SearchNetFlowOptionDataSets([]netflow.OptionsDataFlowSet{options})
+		if err != nil {
+			t.Fatalf("field 50 (%x): %v", value, err)
+		}
+		if !found || rate != 100 {
+			t.Errorf("field 50 (%x): got rate %d, found %t; want 100, true", value, rate, found)
+		}
+	}
+}
+
 func TestProcessMessageNetFlow(t *testing.T) {
 	records := []netflow.DataRecord{
 		netflow.DataRecord{
