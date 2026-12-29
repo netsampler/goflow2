@@ -44,9 +44,13 @@ func (d *FileDriver) openFile() error {
 
 // reopen opens a new file at the configured path, then closes the previous
 // one. When the open fails, the previous file stays in use.
-func (d *FileDriver) reopen() error {
+func (d *FileDriver) reopen(reloadCh <-chan os.Signal) error {
 	d.lock.Lock()
 	defer d.lock.Unlock()
+	// A stopped watcher may still have a queued signal.
+	if d.reloadCh != reloadCh {
+		return nil
+	}
 	old := d.file
 	if err := d.openFile(); err != nil {
 		return err
@@ -59,32 +63,26 @@ func (d *FileDriver) reopen() error {
 
 // Init initializes the output destination and reload handling.
 func (d *FileDriver) Init() error {
+	d.lock.Lock()
+	defer d.lock.Unlock()
 	if d.fileDestination == "" {
 		d.w = os.Stdout
-	} else {
-		var err error
-
-		d.lock.Lock()
-		err = d.openFile()
-		d.lock.Unlock()
-		if err != nil {
-			return fmt.Errorf("file transport init: %w", err)
-		}
-
-		d.reloadCh = make(chan os.Signal, 1)
-		signal.Notify(d.reloadCh, syscall.SIGHUP)
-		reloadCh := d.reloadCh
-		go func() {
-			for {
-				if _, ok := <-reloadCh; !ok {
-					return
-				}
-				if err := d.reopen(); err != nil {
-					slog.Error("error reopening file", slog.String("error", err.Error()))
-				}
-			}
-		}()
+		return nil
 	}
+	if err := d.openFile(); err != nil {
+		return fmt.Errorf("file transport init: %w", err)
+	}
+
+	reloadCh := make(chan os.Signal, 1)
+	d.reloadCh = reloadCh
+	signal.Notify(reloadCh, syscall.SIGHUP)
+	go func() {
+		for range reloadCh {
+			if err := d.reopen(reloadCh); err != nil {
+				slog.Error("error reopening file", slog.String("error", err.Error()))
+			}
+		}
+	}()
 	return nil
 }
 
@@ -112,20 +110,17 @@ func (d *FileDriver) Send(key, data []byte) error {
 
 // Close closes the output file and stops reload handling.
 func (d *FileDriver) Close() error {
-	var closeErr error
-	if d.fileDestination != "" {
-		d.lock.Lock()
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	if reloadCh := d.reloadCh; reloadCh != nil {
+		d.reloadCh = nil
+		signal.Stop(reloadCh)
+		close(reloadCh)
 		if err := d.file.Close(); err != nil {
-			closeErr = fmt.Errorf("close output file: %w", err)
-		}
-		d.lock.Unlock()
-		if d.reloadCh != nil {
-			signal.Stop(d.reloadCh)
-			close(d.reloadCh)
-			d.reloadCh = nil
+			return fmt.Errorf("close output file: %w", err)
 		}
 	}
-	return closeErr
+	return nil
 }
 
 func init() {
