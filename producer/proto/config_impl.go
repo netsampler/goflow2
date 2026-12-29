@@ -179,7 +179,7 @@ type NetFlowMapper struct {
 
 func (m *NetFlowMapper) Map(field netflow.DataField) (MappableField, bool) {
 	if m == nil {
-		return &DataMap{}, false
+		return nil, false
 	}
 	mapped, found := m.data[fmt.Sprintf("%v-%d-%d", field.PenProvided, field.Pen, field.Type)]
 	return mapped, found
@@ -213,9 +213,13 @@ func (m *SFlowMapper) Map(layer string) MapLayerIterator {
 
 func (m *SFlowMapper) ParsePacket(flowMessage ProtoProducerMessageIf, data []byte) (err error) {
 	if m == nil {
-		return ParsePacket(flowMessage, data, m, DefaultEnvironment)
+		return ParsePacket(flowMessage, data, nil, DefaultEnvironment)
 	}
-	return ParsePacket(flowMessage, data, m, m.parserEnvironment)
+	var mapper PacketLayerMapper
+	if len(m.data) > 0 {
+		mapper = m
+	}
+	return ParsePacket(flowMessage, data, mapper, m.parserEnvironment)
 }
 
 // Structure to help the MapCustom functions
@@ -308,6 +312,9 @@ func mapPortsSFlow(ports []SFlowProtocolParse) (ParserEnvironment, error) {
 }
 
 func mapFieldsNetFlow(fields []NetFlowMapField) *NetFlowMapper {
+	if len(fields) == 0 {
+		return nil
+	}
 	ret := make(map[string]*DataMap)
 	for _, field := range fields {
 		dm := &DataMap{}
