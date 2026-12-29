@@ -111,6 +111,35 @@ func TestSendDuringReopen(t *testing.T) {
 	}
 }
 
+func TestQueuedReloadAfterClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "flows.json")
+	d := &FileDriver{fileDestination: path, lock: &sync.Mutex{}}
+	if err := d.Init(); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	})
+	reloadCh := d.reloadCh
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	// Model a SIGHUP already dequeued when the driver closed.
+	err := d.reopen(reloadCh)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("queued reload recreated the output file after Close: stat returned %v", err)
+	}
+	if err != nil {
+		t.Fatalf("ignore queued reload: %v", err)
+	}
+}
+
 // BenchmarkSend measures Send with parallel writers to one file.
 func BenchmarkSend(b *testing.B) {
 	d := &FileDriver{
