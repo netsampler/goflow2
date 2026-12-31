@@ -4,76 +4,20 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/netsampler/goflow2/v3/decoders/netflow"
 	"github.com/netsampler/goflow2/v3/decoders/utils"
 	flowmessage "github.com/netsampler/goflow2/v3/pb"
 	"github.com/netsampler/goflow2/v3/producer"
+	"github.com/netsampler/goflow2/v3/utils/store/samplingrate"
 )
-
-type SamplingRateSystem interface {
-	GetSamplingRate(version uint16, obsDomainId uint32) (uint32, error)
-	AddSamplingRate(version uint16, obsDomainId uint32, samplingRate uint32)
-}
-
-type basicSamplingRateKey struct {
-	version     uint16
-	obsDomainId uint32
-}
-
-type basicSamplingRateSystem struct {
-	sampling     map[basicSamplingRateKey]uint32
-	samplinglock *sync.RWMutex
-}
-
-// CreateSamplingSystem creates a default sampling rate system.
-func CreateSamplingSystem() SamplingRateSystem {
-	ts := &basicSamplingRateSystem{
-		sampling:     make(map[basicSamplingRateKey]uint32),
-		samplinglock: &sync.RWMutex{},
-	}
-	return ts
-}
-
-func (s *basicSamplingRateSystem) AddSamplingRate(version uint16, obsDomainId uint32, samplingRate uint32) {
-	s.samplinglock.Lock()
-	defer s.samplinglock.Unlock()
-	s.sampling[basicSamplingRateKey{
-		version:     version,
-		obsDomainId: obsDomainId,
-	}] = samplingRate
-}
-
-func (s *basicSamplingRateSystem) GetSamplingRate(version uint16, obsDomainId uint32) (uint32, error) {
-	s.samplinglock.RLock()
-	defer s.samplinglock.RUnlock()
-	if samplingRate, ok := s.sampling[basicSamplingRateKey{
-		version:     version,
-		obsDomainId: obsDomainId,
-	}]; ok {
-		return samplingRate, nil
-	}
-
-	return 0, fmt.Errorf("sampling rate not found")
-}
-
-type SingleSamplingRateSystem struct {
-	Sampling uint32
-}
-
-func (s *SingleSamplingRateSystem) AddSamplingRate(version uint16, obsDomainId uint32, samplingRate uint32) {
-}
-
-func (s *SingleSamplingRateSystem) GetSamplingRate(version uint16, obsDomainId uint32) (uint32, error) {
-	return s.Sampling, nil
-}
 
 // NetFlowLookFor searches for a field by type in a data field slice.
 func NetFlowLookFor(dataFields []netflow.DataField, typeId uint16) (bool, interface{}) {
 	for _, dataField := range dataFields {
-		if dataField.Type == typeId {
+		// Standard lookups must exclude enterprise elements, including explicit PEN zero.
+		if !dataField.PenProvided && dataField.Type == typeId {
 			return true, dataField.Value
 		}
 	}
@@ -85,8 +29,13 @@ func NetFlowPopulate(dataFields []netflow.DataField, typeId uint16, addr interfa
 	exists, value := NetFlowLookFor(dataFields, typeId)
 	if exists && value != nil {
 		valueBytes, ok := value.([]byte)
-		valueReader := bytes.NewBuffer(valueBytes)
 		if ok {
+			// Sampling options can encode a uint32 in fewer than four bytes.
+			if dst, ok := addr.(*uint32); ok && len(valueBytes) > 0 && len(valueBytes) < 4 {
+				err := DecodeUNumber(valueBytes, dst)
+				return err == nil, err
+			}
+			valueReader := bytes.NewBuffer(valueBytes)
 			switch addrt := addr.(type) {
 			//case *(net.IP):
 			//	*addrt = valueBytes
@@ -333,13 +282,23 @@ func ConvertNetFlowDataSet(flowMessage *ProtoProducerMessage, version uint16, ba
 			if err := DecodeUNumber(v, &(flowMessage.Packets)); err != nil {
 				return wrapFieldErr(err)
 			}
+		// ng_netflow (FreeBSD/OPNsense) lists OUT_BYTES/OUT_PKTS after IN_BYTES/IN_PKTS
+		// and always sends them as 0: a zero OUT counter must not erase a real IN one.
 		case netflow.NFV9_FIELD_OUT_BYTES:
-			if err := DecodeUNumber(v, &(flowMessage.Bytes)); err != nil {
+			var out uint64
+			if err := DecodeUNumber(v, &out); err != nil {
 				return wrapFieldErr(err)
 			}
+			if out != 0 || flowMessage.Bytes == 0 {
+				flowMessage.Bytes = out
+			}
 		case netflow.NFV9_FIELD_OUT_PKTS:
-			if err := DecodeUNumber(v, &(flowMessage.Packets)); err != nil {
+			var out uint64
+			if err := DecodeUNumber(v, &out); err != nil {
 				return wrapFieldErr(err)
+			}
+			if out != 0 || flowMessage.Packets == 0 {
+				flowMessage.Packets = out
 			}
 
 		// L4
@@ -757,10 +716,8 @@ func SplitIPFIXSets(packetIPFIX netflow.IPFIXPacket) ([]netflow.DataFlowSet, []n
 	return dataFlowSet, templatesFlowSet, optionsTemplatesFlowSet, optionsDataFlowSet
 }
 
-// Convert a NetFlow datastructure to a FlowMessage protobuf
-// Does not put sampling rate
-// ProcessMessageIPFIXConfig processes an IPFIX packet using the config.
-func ProcessMessageIPFIXConfig(packet *netflow.IPFIXPacket, samplingRateSys SamplingRateSystem, config ProtoProducerConfig) (flowMessageSet []producer.ProducerMessage, err error) {
+// ProcessMessageIPFIXConfig converts IPFIX records and resolves their sampling rates.
+func ProcessMessageIPFIXConfig(packet *netflow.IPFIXPacket, ctx netflow.FlowContext, samplingRateStore samplingrate.Store, config ProtoProducerConfig) (flowMessageSet []producer.ProducerMessage, err error) {
 	dataFlowSet, _, _, optionDataFlowSet := SplitIPFIXSets(*packet)
 
 	seqnum := packet.SequenceNumber
@@ -782,21 +739,30 @@ func ProcessMessageIPFIXConfig(packet *netflow.IPFIXPacket, samplingRateSys Samp
 	if err != nil {
 		return flowMessageSet, fmt.Errorf("ipfix option data sets: %w", err)
 	}
-	if samplingRateSys != nil {
+	if samplingRateStore != nil {
 		if found {
-			samplingRateSys.AddSamplingRate(10, obsDomainId, samplingRate)
+			_ = samplingRateStore.Set(ctx, 10, obsDomainId, samplingRate)
 		} else {
-			samplingRate, _ = samplingRateSys.GetSamplingRate(10, obsDomainId)
+			if stored, ok, _ := samplingRateStore.Get(ctx, 10, obsDomainId); ok {
+				samplingRate = stored
+			}
 		}
 	}
-	for _, msg := range flowMessageSet {
-		fmsg, ok := msg.(*ProtoProducerMessage)
-		if !ok {
-			continue
+	selectors := netflow.IPFIXSelectorsFromOptions(optionDataFlowSet)
+	// SearchNetFlowDataSets produces one message per record in wire order.
+	index := 0
+	for _, set := range dataFlowSet {
+		for _, record := range set.Records {
+			fmsg := flowMessageSet[index].(*ProtoProducerMessage)
+			index++
+			rate := selectors.Rate(record.Values)
+			if rate == 0 {
+				rate = samplingRate
+			}
+			fmsg.SequenceNum = seqnum
+			fmsg.SamplingRate = uint64(rate)
+			fmsg.ObservationDomainId = obsDomainId
 		}
-		fmsg.SequenceNum = seqnum
-		fmsg.SamplingRate = uint64(samplingRate)
-		fmsg.ObservationDomainId = obsDomainId
 	}
 	return flowMessageSet, nil
 }
@@ -804,7 +770,7 @@ func ProcessMessageIPFIXConfig(packet *netflow.IPFIXPacket, samplingRateSys Samp
 // Convert a NetFlow datastructure to a FlowMessage protobuf
 // Does not put sampling rate
 // ProcessMessageNetFlowV9Config processes a NetFlow v9 packet using the config.
-func ProcessMessageNetFlowV9Config(packet *netflow.NFv9Packet, samplingRateSys SamplingRateSystem, config ProtoProducerConfig) (flowMessageSet []producer.ProducerMessage, err error) {
+func ProcessMessageNetFlowV9Config(packet *netflow.NFv9Packet, ctx netflow.FlowContext, samplingRateStore samplingrate.Store, config ProtoProducerConfig) (flowMessageSet []producer.ProducerMessage, err error) {
 	dataFlowSet, _, _, optionDataFlowSet := SplitNetFlowSets(*packet)
 
 	seqnum := packet.SequenceNumber
@@ -824,11 +790,13 @@ func ProcessMessageNetFlowV9Config(packet *netflow.NFv9Packet, samplingRateSys S
 	if err != nil {
 		return flowMessageSet, fmt.Errorf("netflow v9 option data sets: %w", err)
 	}
-	if samplingRateSys != nil {
+	if samplingRateStore != nil {
 		if found {
-			samplingRateSys.AddSamplingRate(9, obsDomainId, samplingRate)
+			_ = samplingRateStore.Set(ctx, 9, obsDomainId, samplingRate)
 		} else {
-			samplingRate, _ = samplingRateSys.GetSamplingRate(9, obsDomainId)
+			if stored, ok, _ := samplingRateStore.Get(ctx, 9, obsDomainId); ok {
+				samplingRate = stored
+			}
 		}
 	}
 	for _, msg := range flowMessageSet {

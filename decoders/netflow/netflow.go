@@ -10,6 +10,9 @@ import (
 	"github.com/netsampler/goflow2/v3/decoders/utils"
 )
 
+// ErrorEmptyRecord is returned when decoding a record consumes no bytes.
+var ErrorEmptyRecord = errors.New("record of zero size")
+
 // DecoderError wraps a NetFlow decode error with its decoder name.
 type DecoderError struct {
 	Decoder string
@@ -98,6 +101,7 @@ func DecodeField(payload *bytes.Buffer, field *Field, pen bool) error {
 	}
 	if pen && field.Type&0x8000 != 0 {
 		field.PenProvided = true
+		field.Type ^= 0x8000
 		if err := utils.BinaryDecoder(payload,
 			&field.Pen,
 		); err != nil {
@@ -255,7 +259,8 @@ func DecodeOptionsDataSet(version uint16, payload *bytes.Buffer, listFieldsScope
 	listFieldsScopesSize := GetTemplateSize(version, listFieldsScopes)
 	listFieldsOptionSize := GetTemplateSize(version, listFieldsOption)
 
-	for payload.Len() >= listFieldsScopesSize+listFieldsOptionSize {
+	for payload.Len() > 0 && payload.Len() >= listFieldsScopesSize+listFieldsOptionSize {
+		before := payload.Len()
 		scopeValues, err := DecodeDataSetUsingFields(version, payload, listFieldsScopes)
 		if err != nil {
 			return records, fmt.Errorf("OptionsDataSet: scope [%w]", err)
@@ -263,6 +268,9 @@ func DecodeOptionsDataSet(version uint16, payload *bytes.Buffer, listFieldsScope
 		optionValues, err := DecodeDataSetUsingFields(version, payload, listFieldsOption)
 		if err != nil {
 			return records, fmt.Errorf("OptionsDataSet: options [%w]", err)
+		}
+		if payload.Len() == before {
+			return records, fmt.Errorf("OptionsDataSet: %w", ErrorEmptyRecord)
 		}
 
 		record := OptionsDataRecord{
@@ -279,10 +287,15 @@ func DecodeDataSet(version uint16, payload *bytes.Buffer, listFields []Field) ([
 	var records []DataRecord
 
 	listFieldsSize := GetTemplateSize(version, listFields)
-	for payload.Len() >= listFieldsSize {
+	for payload.Len() > 0 && payload.Len() >= listFieldsSize {
+		before := payload.Len()
 		values, err := DecodeDataSetUsingFields(version, payload, listFields)
 		if err != nil {
 			return records, fmt.Errorf("DataSet: fields [%w]", err)
+		}
+		// Every record must consume input, including its variable-length headers.
+		if payload.Len() == before {
+			return records, fmt.Errorf("DataSet: %w", ErrorEmptyRecord)
 		}
 
 		record := DataRecord{
@@ -294,11 +307,17 @@ func DecodeDataSet(version uint16, payload *bytes.Buffer, listFields []Field) ([
 	return records, nil
 }
 
-func DecodeMessageCommon(payload *bytes.Buffer, templates NetFlowTemplateSystem, obsDomainId uint32, size, version uint16) (flowSets []interface{}, err error) {
+func DecodeMessageCommon(payload *bytes.Buffer, store TemplateStore, ctx FlowContext, obsDomainId uint32, size, version uint16) (flowSets []interface{}, err error) {
 	var read int
 	startSize := payload.Len()
-	for i := 0; ((i < int(size) && version == 9) || (uint16(read) < size && version == 10)) && payload.Len() > 0; i++ {
-		if flowSet, lerr := DecodeMessageCommonFlowSet(payload, templates, obsDomainId, version); lerr != nil && !errors.Is(lerr, ErrorTemplateNotFound) {
+	headerSize := binary.Size(FlowSetHeader{})
+	for i := 0; payload.Len() >= headerSize && (version == 9 || uint16(read) < size); i++ {
+		// Some v9 exporters pad the datagram with zeros after the last FlowSet.
+		tail := payload.Bytes()
+		if version == 9 && binary.BigEndian.Uint32(tail) == 0 && bytes.Count(tail, []byte{0}) == len(tail) {
+			break
+		}
+		if flowSet, lerr := DecodeMessageCommonFlowSet(payload, store, ctx, obsDomainId, version); lerr != nil && !errors.Is(lerr, ErrorTemplateNotFound) {
 			return flowSets, fmt.Errorf("DecodeMessageCommon: %w", lerr)
 		} else {
 			flowSets = append(flowSets, flowSet)
@@ -314,7 +333,7 @@ func DecodeMessageCommon(payload *bytes.Buffer, templates NetFlowTemplateSystem,
 	return flowSets, nil
 }
 
-func DecodeMessageCommonFlowSet(payload *bytes.Buffer, templates NetFlowTemplateSystem, obsDomainId uint32, version uint16) (flowSet interface{}, err error) {
+func DecodeMessageCommonFlowSet(payload *bytes.Buffer, store TemplateStore, ctx FlowContext, obsDomainId uint32, version uint16) (flowSet interface{}, err error) {
 	fsheader := FlowSetHeader{}
 	if err := utils.BinaryDecoder(payload,
 		&fsheader.Id,
@@ -341,9 +360,9 @@ func DecodeMessageCommonFlowSet(payload *bytes.Buffer, templates NetFlowTemplate
 
 		flowSet = templatefs
 
-		if templates != nil {
+		if store != nil {
 			for _, record := range records {
-				if _, err := templates.AddTemplate(version, obsDomainId, record.TemplateId, record); err != nil {
+				if _, err := store.AddTemplate(ctx, version, obsDomainId, record.TemplateId, record); err != nil {
 					return flowSet, &FlowError{version, "FlowSet", obsDomainId, fsheader.Id, err}
 				}
 			}
@@ -361,9 +380,9 @@ func DecodeMessageCommonFlowSet(payload *bytes.Buffer, templates NetFlowTemplate
 		}
 		flowSet = optsTemplatefs
 
-		if templates != nil {
+		if store != nil {
 			for _, record := range records {
-				if _, err := templates.AddTemplate(version, obsDomainId, record.TemplateId, record); err != nil {
+				if _, err := store.AddTemplate(ctx, version, obsDomainId, record.TemplateId, record); err != nil {
 					return flowSet, &FlowError{version, "OptionsTemplateSet", obsDomainId, fsheader.Id, err}
 				}
 			}
@@ -381,9 +400,9 @@ func DecodeMessageCommonFlowSet(payload *bytes.Buffer, templates NetFlowTemplate
 		}
 		flowSet = templatefs
 
-		if templates != nil {
+		if store != nil {
 			for _, record := range records {
-				if _, err := templates.AddTemplate(version, obsDomainId, record.TemplateId, record); err != nil {
+				if _, err := store.AddTemplate(ctx, version, obsDomainId, record.TemplateId, record); err != nil {
 					return flowSet, &FlowError{version, "IPFIX TemplateSet", obsDomainId, fsheader.Id, err}
 				}
 			}
@@ -401,9 +420,9 @@ func DecodeMessageCommonFlowSet(payload *bytes.Buffer, templates NetFlowTemplate
 		}
 		flowSet = optsTemplatefs
 
-		if templates != nil {
+		if store != nil {
 			for _, record := range records {
-				if _, err := templates.AddTemplate(version, obsDomainId, record.TemplateId, record); err != nil {
+				if _, err := store.AddTemplate(ctx, version, obsDomainId, record.TemplateId, record); err != nil {
 					return flowSet, &FlowError{version, "IPFIX OptionsTemplateSet", obsDomainId, fsheader.Id, err}
 				}
 			}
@@ -417,11 +436,11 @@ func DecodeMessageCommonFlowSet(payload *bytes.Buffer, templates NetFlowTemplate
 		flowSet = rawfs
 		dataReader := bytes.NewBuffer(rawfs.Records)
 
-		if templates == nil {
+		if store == nil {
 			return flowSet, &FlowError{version, "Templates", obsDomainId, fsheader.Id, fmt.Errorf("no templates")}
 		}
 
-		template, err := templates.GetTemplate(version, obsDomainId, fsheader.Id)
+		template, err := store.GetTemplate(ctx, version, obsDomainId, fsheader.Id)
 		if err != nil {
 			return flowSet, &FlowError{version, "Decode", obsDomainId, fsheader.Id, err}
 		}
@@ -470,7 +489,7 @@ func DecodeMessageCommonFlowSet(payload *bytes.Buffer, templates NetFlowTemplate
 	return flowSet, nil
 }
 
-func DecodeMessageNetFlow(payload *bytes.Buffer, templates NetFlowTemplateSystem, packetNFv9 *NFv9Packet) error {
+func DecodeMessageNetFlow(payload *bytes.Buffer, store TemplateStore, ctx FlowContext, packetNFv9 *NFv9Packet) error {
 	packetNFv9.Version = 9
 	if err := utils.BinaryDecoder(payload,
 		&packetNFv9.Count,
@@ -484,7 +503,7 @@ func DecodeMessageNetFlow(payload *bytes.Buffer, templates NetFlowTemplateSystem
 	/*size = packetNFv9.Count
 	packetNFv9.Version = version
 	obsDomainId = packetNFv9.SourceId*/
-	flowSets, err := DecodeMessageCommon(payload, templates, packetNFv9.SourceId, packetNFv9.Count, 9)
+	flowSets, err := DecodeMessageCommon(payload, store, ctx, packetNFv9.SourceId, packetNFv9.Count, 9)
 	packetNFv9.FlowSets = flowSets
 	if err != nil {
 		return &DecoderError{"NetFlowV9", err}
@@ -492,7 +511,7 @@ func DecodeMessageNetFlow(payload *bytes.Buffer, templates NetFlowTemplateSystem
 	return nil
 }
 
-func DecodeMessageIPFIX(payload *bytes.Buffer, templates NetFlowTemplateSystem, packetIPFIX *IPFIXPacket) error {
+func DecodeMessageIPFIX(payload *bytes.Buffer, store TemplateStore, ctx FlowContext, packetIPFIX *IPFIXPacket) error {
 	packetIPFIX.Version = 10
 	if err := utils.BinaryDecoder(payload,
 		&packetIPFIX.Length,
@@ -505,7 +524,7 @@ func DecodeMessageIPFIX(payload *bytes.Buffer, templates NetFlowTemplateSystem, 
 	/*size = packetIPFIX.Length
 	packetIPFIX.Version = version
 	obsDomainId = packetIPFIX.ObservationDomainId*/
-	flowSets, err := DecodeMessageCommon(payload, templates, packetIPFIX.ObservationDomainId, packetIPFIX.Length-16, 10)
+	flowSets, err := DecodeMessageCommon(payload, store, ctx, packetIPFIX.ObservationDomainId, packetIPFIX.Length-16, 10)
 	packetIPFIX.FlowSets = flowSets
 	if err != nil {
 		return &DecoderError{"IPFIX", err}
@@ -513,7 +532,7 @@ func DecodeMessageIPFIX(payload *bytes.Buffer, templates NetFlowTemplateSystem, 
 	return nil
 }
 
-func DecodeMessageVersion(payload *bytes.Buffer, templates NetFlowTemplateSystem, packetNFv9 *NFv9Packet, packetIPFIX *IPFIXPacket) error {
+func DecodeMessageVersion(payload *bytes.Buffer, store TemplateStore, ctx FlowContext, packetNFv9 *NFv9Packet, packetIPFIX *IPFIXPacket) error {
 	var version uint16
 
 	if err := utils.BinaryDecoder(payload,
@@ -524,12 +543,12 @@ func DecodeMessageVersion(payload *bytes.Buffer, templates NetFlowTemplateSystem
 
 	switch version {
 	case 9:
-		if err := DecodeMessageNetFlow(payload, templates, packetNFv9); err != nil {
+		if err := DecodeMessageNetFlow(payload, store, ctx, packetNFv9); err != nil {
 			return &DecoderError{"NetFlowV9", err}
 		}
 		return nil
 	case 10:
-		if err := DecodeMessageIPFIX(payload, templates, packetIPFIX); err != nil {
+		if err := DecodeMessageIPFIX(payload, store, ctx, packetIPFIX); err != nil {
 			return &DecoderError{"IPFIX", err}
 		}
 		return nil

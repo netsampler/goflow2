@@ -20,8 +20,8 @@ type RawProducer struct {
 // RawMessage wraps a decoded packet with metadata.
 type RawMessage struct {
 	Message      producer.DecodedPacket `json:"message"`
-	Src          netip.AddrPort `json:"src"`
-	TimeReceived time.Time      `json:"time_received"`
+	Src          netip.AddrPort         `json:"src"`
+	TimeReceived time.Time              `json:"time_received"`
 }
 
 // MarshalJSON renders the raw message with a protocol type field.
@@ -39,10 +39,10 @@ func (m RawMessage) MarshalJSON() ([]byte, error) {
 	}
 
 	tmpStruct := struct {
-		Type         string          `json:"type"`
+		Type         string                 `json:"type"`
 		Message      producer.DecodedPacket `json:"message"`
-		Src          *netip.AddrPort `json:"src"`
-		TimeReceived *time.Time      `json:"time_received"`
+		Src          *netip.AddrPort        `json:"src"`
+		TimeReceived *time.Time             `json:"time_received"`
 	}{
 		Type:         typeStr,
 		Message:      m.Message,

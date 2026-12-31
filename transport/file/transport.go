@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"sync"
@@ -19,7 +20,7 @@ type FileDriver struct {
 	lineSeparator   string
 	w               io.Writer
 	file            *os.File
-	lock            *sync.RWMutex
+	lock            *sync.Mutex
 	reloadCh        chan os.Signal
 }
 
@@ -41,50 +42,57 @@ func (d *FileDriver) openFile() error {
 	return nil
 }
 
-// Init initializes the output destination and reload handling.
-func (d *FileDriver) Init() error {
-	if d.fileDestination == "" {
-		d.w = os.Stdout
-	} else {
-		var err error
-
-		d.lock.Lock()
-		err = d.openFile()
-		d.lock.Unlock()
-		if err != nil {
-			return fmt.Errorf("file transport init: %w", err)
-		}
-
-		d.reloadCh = make(chan os.Signal, 1)
-		signal.Notify(d.reloadCh, syscall.SIGHUP)
-		reloadCh := d.reloadCh
-		go func() {
-			for {
-				if _, ok := <-reloadCh; !ok {
-					return
-				}
-				d.lock.Lock()
-				if err := d.file.Close(); err != nil {
-					d.lock.Unlock()
-					return
-				}
-				err := d.openFile()
-				d.lock.Unlock()
-				if err != nil {
-					return
-				}
-				// if there is an error, keeps using the old file
-			}
-		}()
+// reopen opens a new file at the configured path, then closes the previous
+// one. When the open fails, the previous file stays in use.
+func (d *FileDriver) reopen(reloadCh <-chan os.Signal) error {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	// A stopped watcher may still have a queued signal.
+	if d.reloadCh != reloadCh {
+		return nil
+	}
+	old := d.file
+	if err := d.openFile(); err != nil {
+		return err
+	}
+	if err := old.Close(); err != nil {
+		return fmt.Errorf("close previous file: %w", err)
 	}
 	return nil
 }
 
-// Send writes a formatted message and separator to the destination.
+// Init initializes the output destination and reload handling.
+func (d *FileDriver) Init() error {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	if d.fileDestination == "" {
+		d.w = os.Stdout
+		return nil
+	}
+	if err := d.openFile(); err != nil {
+		return fmt.Errorf("file transport init: %w", err)
+	}
+
+	reloadCh := make(chan os.Signal, 1)
+	d.reloadCh = reloadCh
+	signal.Notify(reloadCh, syscall.SIGHUP)
+	go func() {
+		for range reloadCh {
+			if err := d.reopen(reloadCh); err != nil {
+				slog.Error("error reopening file", slog.String("error", err.Error()))
+			}
+		}
+	}()
+	return nil
+}
+
+// Send writes a formatted message and separator to the destination. The lock
+// covers both writes, so a message is never split by a concurrent Send or by a
+// reopen on SIGHUP.
 func (d *FileDriver) Send(key, data []byte) error {
-	d.lock.RLock()
+	d.lock.Lock()
+	defer d.lock.Unlock()
 	w := d.w
-	d.lock.RUnlock()
 	if len(data) > 0 {
 		if _, err := w.Write(data); err != nil {
 			return fmt.Errorf("write message: %w", err)
@@ -102,25 +110,22 @@ func (d *FileDriver) Send(key, data []byte) error {
 
 // Close closes the output file and stops reload handling.
 func (d *FileDriver) Close() error {
-	var closeErr error
-	if d.fileDestination != "" {
-		d.lock.Lock()
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	if reloadCh := d.reloadCh; reloadCh != nil {
+		d.reloadCh = nil
+		signal.Stop(reloadCh)
+		close(reloadCh)
 		if err := d.file.Close(); err != nil {
-			closeErr = fmt.Errorf("close output file: %w", err)
-		}
-		d.lock.Unlock()
-		if d.reloadCh != nil {
-			signal.Stop(d.reloadCh)
-			close(d.reloadCh)
-			d.reloadCh = nil
+			return fmt.Errorf("close output file: %w", err)
 		}
 	}
-	return closeErr
+	return nil
 }
 
 func init() {
 	d := &FileDriver{
-		lock: &sync.RWMutex{},
+		lock: &sync.Mutex{},
 	}
 	transport.RegisterTransportDriver("file", d)
 }
