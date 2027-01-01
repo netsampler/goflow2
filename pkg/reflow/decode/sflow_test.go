@@ -321,6 +321,40 @@ func TestDecodeSFlowSampledHeaderBytesUseFrameLength(t *testing.T) {
 	}
 }
 
+func TestDecodeSFlowSampledIPTCPFlags(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ip     utils.IPAddress
+		record func(sflow.SampledIPBase) interface{}
+	}{
+		"ipv4": {make(utils.IPAddress, 4), func(b sflow.SampledIPBase) interface{} { return sflow.SampledIPv4{SampledIPBase: b} }},
+		"ipv6": {make(utils.IPAddress, 16), func(b sflow.SampledIPBase) interface{} { return sflow.SampledIPv6{SampledIPBase: b} }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := tc.record(sflow.SampledIPBase{Protocol: 6, SrcIP: tc.ip, DstIP: tc.ip, TcpFlags: 0x02})
+			encoded, err := sflow.EncodeMessage(&sflow.Packet{
+				Version: 5,
+				AgentIP: utils.IPAddress{198, 51, 100, 1},
+				Samples: []interface{}{
+					sflow.FlowSample{
+						Header:  sflow.SampleHeader{Format: sflow.SAMPLE_FORMAT_FLOW},
+						Records: []sflow.FlowRecord{{Data: data}},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("EncodeMessage returned error: %v", err)
+			}
+			decoded, err := (&builtIn{}).decodeSFlow(&event.Event{Source: event.SourceMetadata{Type: "flow"}}, encoded, 5)
+			if err != nil {
+				t.Fatalf("decodeSFlow returned error: %v", err)
+			}
+			if got := decoded[0].Fields["tcp_flags"]; got != uint32(0x02) {
+				t.Fatalf("expected tcp_flags=2, got %#v", got)
+			}
+		})
+	}
+}
+
 func TestDecodeSFlowExtendedNATMPLSFieldsAndPreservesRecords(t *testing.T) {
 	packet := &sflow.Packet{
 		Version:        5,

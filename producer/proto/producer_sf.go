@@ -87,6 +87,7 @@ func SearchSFlowSampleConfig(flowMessage *ProtoProducerMessage, flowSample inter
 			flowMessage.Proto = recordData.Protocol
 			flowMessage.SrcPort = recordData.SrcPort
 			flowMessage.DstPort = recordData.DstPort
+			flowMessage.TcpFlags = recordData.TcpFlags
 			flowMessage.IpTos = recordData.Tos
 			flowMessage.Etype = 0x800
 		case sflow.SampledIPv6:
@@ -100,6 +101,7 @@ func SearchSFlowSampleConfig(flowMessage *ProtoProducerMessage, flowSample inter
 			flowMessage.Proto = recordData.Protocol
 			flowMessage.SrcPort = recordData.SrcPort
 			flowMessage.DstPort = recordData.DstPort
+			flowMessage.TcpFlags = recordData.TcpFlags
 			flowMessage.IpTos = recordData.Priority
 			flowMessage.Etype = 0x86dd
 		case sflow.ExtendedRouter:
