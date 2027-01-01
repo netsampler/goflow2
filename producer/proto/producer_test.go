@@ -192,6 +192,30 @@ func TestProcessMessageSFlowBytesUseFrameLength(t *testing.T) {
 	}
 }
 
+func TestProcessMessageSFlowTCPFlags(t *testing.T) {
+	base := sflow.SampledIPBase{Protocol: 6, TcpFlags: 0x02}
+	for name, data := range map[string]interface{}{
+		"ipv4": sflow.SampledIPv4{SampledIPBase: base},
+		"ipv6": sflow.SampledIPv6{SampledIPBase: base},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pkt := sflow.Packet{
+				Version: 5,
+				Samples: []interface{}{
+					sflow.FlowSample{SamplingRate: 1, Records: []sflow.FlowRecord{{Data: data}}},
+				},
+			}
+			msgs, err := ProcessMessageSFlowConfig(&pkt, nil)
+			if assert.Nil(t, err) && assert.Len(t, msgs, 1) {
+				msg, ok := msgs[0].(*ProtoProducerMessage)
+				if assert.True(t, ok) {
+					assert.Equal(t, uint32(0x02), msg.TcpFlags)
+				}
+			}
+		})
+	}
+}
+
 func TestExpandedSFlowDecode(t *testing.T) {
 	flowMessages, err := ProcessMessageSFlowConfig(getSflowPacket(), nil)
 	flowMessageIf := flowMessages[0]

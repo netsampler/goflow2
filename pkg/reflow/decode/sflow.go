@@ -118,6 +118,7 @@ func (d *builtIn) eventFromSFlowSample(base *event.Event, packet *sflow.Packet, 
 			fields["dst_addr"] = string(data.DstIP)
 			fields["src_port"] = data.SrcPort
 			fields["dst_port"] = data.DstPort
+			fields["tcp_flags"] = data.TcpFlags
 			fields["proto"] = data.Protocol
 			fields["proto_name"] = ipProtocolName(uint32(data.Protocol))
 			if !hasFrameLength {
@@ -128,6 +129,7 @@ func (d *builtIn) eventFromSFlowSample(base *event.Event, packet *sflow.Packet, 
 			fields["dst_addr"] = string(data.DstIP)
 			fields["src_port"] = data.SrcPort
 			fields["dst_port"] = data.DstPort
+			fields["tcp_flags"] = data.TcpFlags
 			fields["proto"] = data.Protocol
 			fields["proto_name"] = ipProtocolName(uint32(data.Protocol))
 			if !hasFrameLength {
