@@ -58,3 +58,66 @@ func TestCacheMatchesBothSidesOfNAT(t *testing.T) {
 		t.Fatal("destroy did not remove translated aliases")
 	}
 }
+
+func TestCacheWithholdsMappingsUntilResynchronized(t *testing.T) {
+	e := fixtureEntry()
+	c := NewCache(8)
+	c.Upsert(e)
+	c.invalidate()
+	if _, ok := c.Lookup(e.Reply.Reverse()); ok {
+		t.Fatal("invalidated cache returned a stale mapping")
+	}
+
+	c.BeginSnapshot()
+	c.Upsert(e)
+	if _, ok := c.Lookup(e.Reply.Reverse()); ok {
+		t.Fatal("cache returned a mapping from an incomplete snapshot")
+	}
+	c.EndSnapshot()
+	if m, ok := c.Lookup(e.Reply.Reverse()); !ok || m.Entry.ID != e.ID {
+		t.Fatalf("completed snapshot did not restore the mapping: %+v", m)
+	}
+}
+
+func TestStaleCacheGraceDoesNotExtendOnRetry(t *testing.T) {
+	e := fixtureEntry()
+	observed := e.Reply.Reverse()
+	c := newCache(8, time.Minute)
+	c.Upsert(e)
+	c.invalidate()
+	if got, ok := c.LookupStale(observed); !ok || got.Entry.ID != e.ID {
+		t.Fatalf("last-known mapping = %+v, found=%t", got, ok)
+	}
+	deadline := c.staleUntil
+	c.BeginSnapshot()
+	c.Upsert(e)
+	c.invalidate()
+	if c.staleUntil != deadline {
+		t.Fatalf("retry changed stale-cache deadline from %s to %s", deadline, c.staleUntil)
+	}
+
+	expired := time.Now().Add(-time.Second)
+	c.staleUntil = expired
+	if _, ok := c.LookupStale(observed); ok {
+		t.Fatal("grace period ended but the old mapping was still available")
+	}
+}
+
+func TestStaleCacheDropsKnownDeletedAndExpiredMappings(t *testing.T) {
+	live := fixtureEntry()
+	expired := live
+	expired.Original.SrcPort++
+	expired.Reply.DstPort++
+	expired.Expires = time.Now().Add(-time.Second)
+	c := newCache(8, time.Minute)
+	c.Upsert(live)
+	c.Upsert(expired)
+	c.invalidate()
+	c.DeleteEntry(live)
+	if _, ok := c.LookupStale(live.Reply.Reverse()); ok {
+		t.Fatal("known deleted connection was still available as stale")
+	}
+	if _, ok := c.LookupStale(expired.Reply.Reverse()); ok {
+		t.Fatal("kernel-expired connection was still available as stale")
+	}
+}

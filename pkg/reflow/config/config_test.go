@@ -13,6 +13,26 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestLoadConntrackStaleCacheGrace(t *testing.T) {
+	cfg, err := LoadBytes("reflow.yaml", []byte(`
+sources:
+  - network: conntrack
+    conntrack:
+      name: router
+      stale_cache_grace_ms: 2000
+encoder:
+  type: json
+sink:
+  type: stdout
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Sources[0].Conntrack.StaleCacheGraceMS; got != 2000 {
+		t.Fatalf("conntrack stale-cache grace = %d ms, want 2000 ms", got)
+	}
+}
+
 func TestLoadSetsAggregatorDefaultsAndLoadsFlowDataFields(t *testing.T) {
 	dir := t.TempDir()
 

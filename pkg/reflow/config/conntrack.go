@@ -1,16 +1,21 @@
 package config
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+	"time"
+)
 
 // ConntrackSourceConfig describes a local kernel conntrack table and shared cache.
 // The source runs in ReFlow's network namespace; zone selects a single table.
 type ConntrackSourceConfig struct {
-	Name             string `yaml:"name"`
-	Zone             uint16 `yaml:"zone,omitempty"`
-	MaxEntries       int    `yaml:"max_entries,omitempty"`
-	ResyncIntervalMS int    `yaml:"resync_interval_ms,omitempty"`
-	ReceiveBuffer    int    `yaml:"receive_buffer,omitempty"`
-	EmitEvents       bool   `yaml:"emit_events,omitempty"`
+	Name              string `yaml:"name"`
+	Zone              uint16 `yaml:"zone,omitempty"`
+	MaxEntries        int    `yaml:"max_entries,omitempty"`
+	ResyncIntervalMS  int    `yaml:"resync_interval_ms,omitempty"`
+	ReceiveBuffer     int    `yaml:"receive_buffer,omitempty"`
+	EmitEvents        bool   `yaml:"emit_events,omitempty"`
+	StaleCacheGraceMS int    `yaml:"stale_cache_grace_ms,omitempty"`
 }
 
 // ConntrackProcessorConfig selects the named input used to enrich local packets.
@@ -36,6 +41,9 @@ func NormalizeConntrackSource(src *SourceConfig) error {
 	}
 	if c.MaxEntries < 1 || c.ResyncIntervalMS < 1000 || c.ReceiveBuffer < 1 {
 		return fmt.Errorf("conntrack max_entries and receive_buffer must be positive; resync_interval_ms must be >= 1000")
+	}
+	if c.StaleCacheGraceMS < 0 || int64(c.StaleCacheGraceMS) > math.MaxInt64/int64(time.Millisecond) {
+		return fmt.Errorf("conntrack stale_cache_grace_ms must be a nonnegative duration in milliseconds")
 	}
 	src.Type = "conntrack"
 	src.Address = c.Name

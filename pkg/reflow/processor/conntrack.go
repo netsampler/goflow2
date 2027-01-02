@@ -71,6 +71,11 @@ func (p *Builtin) enrichConntrack(evt *event.Event) {
 	match, ok := p.conntrack.Lookup(tuple)
 	fields["conntrack_match"] = ok
 	if !ok {
+		if stale, found := p.conntrack.LookupStale(tuple); found {
+			fields["conntrack_stale"] = true
+			setConntrackTuple(fields, "conntrack_stale_pre_nat", stale.PreNAT())
+			setConntrackTuple(fields, "conntrack_stale_post_nat", stale.PostNAT())
+		}
 		return
 	}
 	pre, post := match.PreNAT(), match.PostNAT()
@@ -102,4 +107,11 @@ func (p *Builtin) enrichConntrack(evt *event.Event) {
 		fields["src_port"] = uint32(pre.SrcPort)
 		fields["dst_port"] = uint32(pre.DstPort)
 	}
+}
+
+func setConntrackTuple(fields map[string]any, prefix string, tuple conntrack.Tuple) {
+	fields[prefix+"_src_addr"] = tuple.Src.String()
+	fields[prefix+"_dst_addr"] = tuple.Dst.String()
+	fields[prefix+"_src_port"] = uint32(tuple.SrcPort)
+	fields[prefix+"_dst_port"] = uint32(tuple.DstPort)
 }

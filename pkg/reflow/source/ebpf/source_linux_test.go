@@ -5,8 +5,12 @@ package ebpf
 import (
 	"encoding/binary"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -312,9 +316,10 @@ func testSKBMetadataSize() int {
 	return 44
 }
 
+const conntrackTestLine = "ipv4 2 tcp 6 431999 ESTABLISHED src=192.168.1.10 dst=198.51.100.20 sport=12345 dport=443 packets=10 bytes=1000 src=198.51.100.20 dst=203.0.113.9 sport=443 dport=54321 packets=8 bytes=900 [ASSURED] mark=0 use=1"
+
 func TestConntrackLineExtractsNATMetadata(t *testing.T) {
-	line := "ipv4 2 tcp 6 431999 ESTABLISHED src=192.168.1.10 dst=198.51.100.20 sport=12345 dport=443 packets=10 bytes=1000 src=198.51.100.20 dst=203.0.113.9 sport=443 dport=54321 packets=8 bytes=900 [ASSURED] mark=0 use=1"
-	meta, ok := parseConntrackLine(line)
+	meta, ok := parseConntrackLine(conntrackTestLine)
 	if !ok {
 		t.Fatalf("expected conntrack line to parse")
 	}
@@ -330,6 +335,51 @@ func TestConntrackLineExtractsNATMetadata(t *testing.T) {
 	if meta.state != "established" || meta.status != "assured" {
 		t.Fatalf("unexpected state/status: %q/%q", meta.state, meta.status)
 	}
+}
+
+func TestConntrackRefreshReplacesFailedSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nf_conntrack")
+	if err := os.WriteFile(path, []byte(conntrackTestLine), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tracker := newConntrackTracker(path)
+	source := &Source{
+		cfg:                   config.SourceConfig{Network: "ebpf", Interface: "capture0", Type: "bytes", SampleEvery: 1},
+		captureInterfaceIndex: 7,
+		interfaceNames:        map[uint32]string{7: "capture0"},
+		conntrack:             tracker,
+	}
+	frame := testIPv4TCPFrame("192.168.1.10", "198.51.100.20", 12345, 443)
+	sample := make([]byte, testSKBMetadataSize()+len(frame))
+	binary.LittleEndian.PutUint32(sample, uint32(len(frame)))
+	binary.LittleEndian.PutUint32(sample[24:28], 7)
+	copy(sample[testSKBMetadataSize():], frame)
+	checkPacket := func(wantPort any) {
+		t.Helper()
+		var captured *event.Event
+		err := source.emitPerfSample(sample, func(evt *event.Event) error {
+			captured = evt
+			return nil
+		})
+		if err != nil || captured == nil {
+			t.Fatalf("capture returned no packet: %v", err)
+		}
+		if got := captured.Internal["conntrack_reply_dst_port"]; got != wantPort {
+			t.Fatalf("captured NAT port = %v, want %v", got, wantPort)
+		}
+	}
+	checkPacket(uint32(54321))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	tracker.nextLoad = time.Time{}
+	checkPacket(nil)
+	updated := strings.Replace(conntrackTestLine, "dport=54321", "dport=54322", 1)
+	if err := os.WriteFile(path, []byte(updated), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tracker.nextLoad = time.Time{}
+	checkPacket(uint32(54322))
 }
 
 func TestPacketConntrackTupleParsesIPv4TCP(t *testing.T) {
