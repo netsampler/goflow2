@@ -6,6 +6,7 @@ import (
 
 	"github.com/netsampler/goflow2/decoders/netflow"
 	"github.com/netsampler/goflow2/decoders/sflow"
+	flowmessage "github.com/netsampler/goflow2/pb"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -80,6 +81,26 @@ func TestNetFlowCounterPrecedence(t *testing.T) {
 			assert.Equal(t, tc.packets, msg.Packets)
 		})
 	}
+}
+
+func TestParseSampledHeaderIPv4Options(t *testing.T) {
+	header := sflow.SampledHeader{
+		Protocol: 1,
+		HeaderData: []byte{
+			0x00, 0x53, 0x00, 0x00, 0x00, 0x01, 0x00, 0x53, 0x00, 0x00, 0x00, 0x02, 0x08, 0x00, // Ethernet
+			0x46, 0x00, 0x00, 0x30, 0xab, 0xab, 0x00, 0x00, 0xff, 0x06, 0x00, 0x00, // IPv4, IHL 6
+			10, 0, 0, 1, 10, 0, 0, 2, 0x01, 0x01, 0x01, 0x01, // Addresses and four NOP options
+			0xc3, 0x50, 0x01, 0xbb, 0, 0, 0, 1, 0, 0, 0, 2, 0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0, // TCP
+			0xde, 0xad, 0xbe, 0xef, // Payload
+		},
+	}
+	var message flowmessage.FlowMessage
+	if err := ParseSampledHeader(&message, &header); err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, uint32(50000), message.SrcPort)
+	assert.Equal(t, uint32(443), message.DstPort)
+	assert.Equal(t, uint32(0x18), message.TcpFlags)
 }
 
 func TestProcessMessageSFlow(t *testing.T) {
