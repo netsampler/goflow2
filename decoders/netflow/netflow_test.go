@@ -81,6 +81,40 @@ func (s *testTemplateStore) GetAll() map[string]FlowBaseTemplateSet {
 func (s *testTemplateStore) Start() {}
 func (s *testTemplateStore) Close() {}
 
+func TestDecodeIPFIXPreservesTemplatesOnWithdrawal(t *testing.T) {
+	const domainID = 42
+	store := newTestTemplateStore()
+	ctx := FlowContext{RouterKey: "router1"}
+	message := []byte{
+		0x00, 0x0a, 0x00, 0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, domainID,
+		0x00, 0x02, 0x00, 0x10, // Template Set
+		0x01, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x04, // Template 256
+		0x01, 0x00, 0x00, 0x00, // Withdraw template 256
+		0x00, 0x03, 0x00, 0x24, // Options Template Set
+		0x01, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x01, 0x00, 0x04, 0x00, 0x02, 0x00, 0x04, // Template 257
+		0x00, 0x03, 0x00, 0x00, // Withdraw all Options Templates
+		0x01, 0x02, 0x00, 0x02, 0x00, 0x01, 0x00, 0x01, 0x00, 0x04, 0x00, 0x02, 0x00, 0x04, // Template 258
+	}
+
+	var packet IPFIXPacket
+	require.NoError(t, DecodeMessageVersion(bytes.NewBuffer(message), store, ctx, nil, &packet))
+	flowTemplate, err := store.GetTemplate(ctx, 10, domainID, 256)
+	require.NoError(t, err)
+	require.Equal(t, TemplateRecord{TemplateId: 256, FieldCount: 1, Fields: []Field{{Type: 8, Length: 4}}}, flowTemplate)
+
+	for _, id := range []uint16{257, 258} {
+		optionsTemplate, err := store.GetTemplate(ctx, 10, domainID, id)
+		require.NoError(t, err)
+		require.Equal(t, IPFIXOptionsTemplateRecord{
+			TemplateId:      id,
+			FieldCount:      2,
+			ScopeFieldCount: 1,
+			Scopes:          []Field{{Type: 1, Length: 4}},
+			Options:         []Field{{Type: 2, Length: 4}},
+		}, optionsTemplate)
+	}
+}
+
 func TestDecodeNetFlowV9(t *testing.T) {
 	store := newTestTemplateStore()
 	ctx := FlowContext{RouterKey: "router1"}

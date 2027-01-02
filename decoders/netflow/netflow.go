@@ -118,12 +118,26 @@ func DecodeIPFIXOptionsTemplateSet(payload *bytes.Buffer) ([]IPFIXOptionsTemplat
 	var err error
 	for payload.Len() >= 4 {
 		optsTemplateRecord := IPFIXOptionsTemplateRecord{}
-		err = utils.BinaryDecoder(payload,
-			&optsTemplateRecord.TemplateId,
-			&optsTemplateRecord.FieldCount,
-			&optsTemplateRecord.ScopeFieldCount)
+		err = utils.BinaryDecoder(payload, &optsTemplateRecord.TemplateId, &optsTemplateRecord.FieldCount)
 		if err != nil {
 			return records, fmt.Errorf("IPFIXOptionsTemplateSet: header [%w]", err)
+		}
+		// A withdrawal omits the Scope Field Count and all field specifiers.
+		if optsTemplateRecord.FieldCount == 0 {
+			records = append(records, optsTemplateRecord)
+			continue
+		}
+		if optsTemplateRecord.TemplateId < 256 {
+			return records, fmt.Errorf("IPFIXOptionsTemplateSet: template ID below 256")
+		}
+		if err := utils.BinaryDecoder(payload, &optsTemplateRecord.ScopeFieldCount); err != nil {
+			return records, fmt.Errorf("IPFIXOptionsTemplateSet: header [%w]", err)
+		}
+		if optsTemplateRecord.ScopeFieldCount == 0 {
+			return records, fmt.Errorf("IPFIXOptionsTemplateSet: scope field count is zero")
+		}
+		if optsTemplateRecord.ScopeFieldCount > optsTemplateRecord.FieldCount {
+			return records, fmt.Errorf("IPFIXOptionsTemplateSet: negative length")
 		}
 
 		fields := make([]Field, int(optsTemplateRecord.ScopeFieldCount)) // max 65532 which would be 589KB
@@ -137,9 +151,6 @@ func DecodeIPFIXOptionsTemplateSet(payload *bytes.Buffer) ([]IPFIXOptionsTemplat
 		optsTemplateRecord.Scopes = fields
 
 		optionsSize := int(optsTemplateRecord.FieldCount) - int(optsTemplateRecord.ScopeFieldCount)
-		if optionsSize < 0 {
-			return records, fmt.Errorf("IPFIXOptionsTemplateSet: negative length")
-		}
 		fields = make([]Field, optionsSize)
 		for i := 0; i < optionsSize; i++ {
 			field := Field{}
@@ -170,8 +181,8 @@ func DecodeTemplateSet(version uint16, payload *bytes.Buffer) ([]TemplateRecord,
 			return records, fmt.Errorf("TemplateSet: reading header [%w]", err)
 		}
 
-		if int(templateRecord.FieldCount) < 0 {
-			return records, fmt.Errorf("TemplateSet: zero count")
+		if version == 10 && templateRecord.FieldCount > 0 && templateRecord.TemplateId < 256 {
+			return records, fmt.Errorf("TemplateSet: template ID below 256")
 		}
 
 		fields := make([]Field, int(templateRecord.FieldCount)) // max 65532 which would be 589KB
@@ -346,6 +357,9 @@ func DecodeMessageCommonFlowSet(payload *bytes.Buffer, store TemplateStore, ctx 
 	if nextrelpos < 0 {
 		return flowSet, fmt.Errorf("negative length")
 	}
+	if version == 10 && nextrelpos > payload.Len() {
+		return flowSet, fmt.Errorf("IPFIX set length exceeds message")
+	}
 
 	if fsheader.Id == 0 && version == 9 {
 		templateReader := bytes.NewBuffer(payload.Next(nextrelpos))
@@ -402,6 +416,10 @@ func DecodeMessageCommonFlowSet(payload *bytes.Buffer, store TemplateStore, ctx 
 
 		if store != nil {
 			for _, record := range records {
+				// IPFIX over UDP ignores template withdrawals.
+				if record.FieldCount == 0 {
+					continue
+				}
 				if _, err := store.AddTemplate(ctx, version, obsDomainId, record.TemplateId, record); err != nil {
 					return flowSet, &FlowError{version, "IPFIX TemplateSet", obsDomainId, fsheader.Id, err}
 				}
@@ -422,6 +440,10 @@ func DecodeMessageCommonFlowSet(payload *bytes.Buffer, store TemplateStore, ctx 
 
 		if store != nil {
 			for _, record := range records {
+				// IPFIX over UDP ignores template withdrawals.
+				if record.FieldCount == 0 {
+					continue
+				}
 				if _, err := store.AddTemplate(ctx, version, obsDomainId, record.TemplateId, record); err != nil {
 					return flowSet, &FlowError{version, "IPFIX OptionsTemplateSet", obsDomainId, fsheader.Id, err}
 				}
@@ -521,10 +543,16 @@ func DecodeMessageIPFIX(payload *bytes.Buffer, store TemplateStore, ctx FlowCont
 	); err != nil {
 		return &DecoderError{"IPFIX header", err}
 	}
-	/*size = packetIPFIX.Length
-	packetIPFIX.Version = version
-	obsDomainId = packetIPFIX.ObservationDomainId*/
-	flowSets, err := DecodeMessageCommon(payload, store, ctx, packetIPFIX.ObservationDomainId, packetIPFIX.Length-16, 10)
+	const headerLength = 16
+	bodyLength := int(packetIPFIX.Length) - headerLength
+	if bodyLength < 0 {
+		return &DecoderError{"IPFIX header", fmt.Errorf("message length too small")}
+	}
+	if bodyLength > payload.Len() {
+		return &DecoderError{"IPFIX header", fmt.Errorf("truncated message")}
+	}
+	body := bytes.NewBuffer(payload.Next(bodyLength))
+	flowSets, err := DecodeMessageCommon(body, store, ctx, packetIPFIX.ObservationDomainId, uint16(bodyLength), 10)
 	packetIPFIX.FlowSets = flowSets
 	if err != nil {
 		return &DecoderError{"IPFIX", err}
