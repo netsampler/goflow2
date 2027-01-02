@@ -67,6 +67,23 @@ YAML, then run `./reflow -config reflow.yaml`. An
 [interface options example](cmd/reflow/reflow-json-interface-options-to-ipfix.yaml)
 shows custom aggregation fields and IPFIX options export.
 
+### ReFlow JSON field selection
+
+Set `encoder.json.keep_fields` to a list of exact field names to export from
+the selected JSON flavor.
+
+```yaml
+encoder:
+  type: json
+  json:
+    keep_fields: [src_addr, dst_addr, packets, bytes]
+```
+
+An omitted or empty list leaves the flavor's field selection in effect.
+`drop_fields` can also be set and takes precedence for names in both lists.
+For canonical JSON, the filter applies to the `fields` object inside the
+event envelope.
+
 ### ReFlow metrics
 
 Set `OTEL_METRICS_EXPORTER=otlp` to export ReFlow metrics over OTLP/HTTP.

@@ -69,6 +69,50 @@ func TestJSONEncoderDropsConfiguredFieldsFromCanonicalOutput(t *testing.T) {
 	}
 }
 
+func TestJSONEncoderKeepsConfiguredOutputFields(t *testing.T) {
+	evt := &event.Event{
+		Kind: "data",
+		Fields: map[string]any{
+			"src_addr": "192.0.2.10",
+			"bytes":    uint64(64),
+			"input_if": uint32(7),
+		},
+	}
+	for _, tt := range []struct {
+		flavor string
+		field  string
+		want   any
+	}{
+		{flavor: "canonical", field: "src_addr", want: "192.0.2.10"},
+		{flavor: "vendor", field: "src_addr", want: "192.0.2.10"},
+		{flavor: "goflow2v2", field: "in_if", want: float64(7)},
+	} {
+		t.Run(tt.flavor, func(t *testing.T) {
+			enc := NewJSONEncoder(config.EncoderConfig{JSON: config.JSONConfig{
+				Flavor: tt.flavor, KeepFields: []string{tt.field, "bytes"}, DropFields: []string{"bytes"},
+			}})
+			payloads, err := enc.Encode(evt)
+			if err != nil || len(payloads) != 1 {
+				t.Fatalf("Encode returned %d payloads: %v", len(payloads), err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(payloads[0], &decoded); err != nil {
+				t.Fatal(err)
+			}
+			fields := decoded
+			if tt.flavor == "canonical" {
+				if decoded["kind"] != evt.Kind {
+					t.Fatalf("canonical envelope lost its kind: %#v", decoded)
+				}
+				fields, _ = decoded["fields"].(map[string]any)
+			}
+			if len(fields) != 1 || fields[tt.field] != tt.want {
+				t.Fatalf("got %#v, want only %s=%v", fields, tt.field, tt.want)
+			}
+		})
+	}
+}
+
 func TestJSONEncoderGoFlow2V2PrefersNanosecondTimeFields(t *testing.T) {
 	enc := NewJSONEncoder(config.EncoderConfig{
 		Type: "json",

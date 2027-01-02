@@ -409,6 +409,7 @@ type TemplatedFlowConfig struct {
 
 type JSONConfig struct {
 	Flavor     string   `yaml:"flavor"`
+	KeepFields []string `yaml:"keep_fields,omitempty"`
 	DropFields []string `yaml:"drop_fields"`
 }
 
