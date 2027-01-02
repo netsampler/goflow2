@@ -10,17 +10,23 @@ import (
 
 type JSONEncoder struct {
 	flavor     string
+	keepFields map[string]struct{}
 	dropFields map[string]struct{}
 }
 
 // NewJSONEncoder creates the stateless JSON event encoder.
 func NewJSONEncoder(cfg config.EncoderConfig) *JSONEncoder {
+	keepFields := make(map[string]struct{}, len(cfg.JSON.KeepFields))
+	for _, field := range cfg.JSON.KeepFields {
+		keepFields[field] = struct{}{}
+	}
 	dropFields := make(map[string]struct{}, len(cfg.JSON.DropFields))
 	for _, field := range cfg.JSON.DropFields {
 		dropFields[field] = struct{}{}
 	}
 	return &JSONEncoder{
 		flavor:     cfg.JSON.Flavor,
+		keepFields: keepFields,
 		dropFields: dropFields,
 	}
 }
@@ -86,13 +92,8 @@ func (e JSONEncoder) formatEvent(evt *event.Event) any {
 	}
 }
 
-// filterEvent preserves the original event when no fields were dropped to avoid
-// allocating a shallow copy for the common case.
+// filterEvent copies the envelope only when the field map changes.
 func (e JSONEncoder) filterEvent(evt *event.Event) any {
-	if len(e.dropFields) == 0 || len(evt.Fields) == 0 {
-		return evt
-	}
-
 	filteredFields := e.filterMap(evt.Fields)
 	if len(filteredFields) == len(evt.Fields) {
 		return evt
@@ -103,14 +104,24 @@ func (e JSONEncoder) filterEvent(evt *event.Event) any {
 	return &filtered
 }
 
-// filterMap applies the configured drop-fields policy to a map payload.
+// filterMap selects output fields and gives drop_fields precedence.
 func (e JSONEncoder) filterMap(fields map[string]any) map[string]any {
-	if len(fields) == 0 || len(e.dropFields) == 0 {
+	keepOnly := len(e.keepFields) > 0
+	if len(fields) == 0 || (!keepOnly && len(e.dropFields) == 0) {
 		return fields
 	}
 
-	filtered := make(map[string]any, len(fields))
+	capacity := len(fields)
+	if keepOnly {
+		capacity = min(capacity, len(e.keepFields))
+	}
+	filtered := make(map[string]any, capacity)
 	for key, value := range fields {
+		if keepOnly {
+			if _, keep := e.keepFields[key]; !keep {
+				continue
+			}
+		}
 		if _, drop := e.dropFields[key]; drop {
 			continue
 		}

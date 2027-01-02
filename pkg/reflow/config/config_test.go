@@ -1820,7 +1820,7 @@ sink:
 	}
 }
 
-func TestLoadSupportsJSONDropFields(t *testing.T) {
+func TestLoadSupportsJSONFieldFilters(t *testing.T) {
 	dir := t.TempDir()
 
 	cfgPath := filepath.Join(dir, "reflow.yaml")
@@ -1837,6 +1837,9 @@ encoder:
   type: json
   json:
     flavor: canonical
+    keep_fields:
+      - src_addr
+      - dst_addr
     drop_fields:
       - header_data
       - payload
@@ -1852,10 +1855,10 @@ sink:
 		t.Fatalf("Load returned error: %v", err)
 	}
 
-	if len(cfg.Encoder.JSON.DropFields) != 2 {
-		t.Fatalf("expected 2 json.drop_fields entries, got %#v", cfg.Encoder.JSON.DropFields)
+	if !slices.Equal(cfg.Encoder.JSON.KeepFields, []string{"src_addr", "dst_addr"}) {
+		t.Fatalf("unexpected json.keep_fields contents: %#v", cfg.Encoder.JSON.KeepFields)
 	}
-	if cfg.Encoder.JSON.DropFields[0] != "header_data" || cfg.Encoder.JSON.DropFields[1] != "payload" {
+	if !slices.Equal(cfg.Encoder.JSON.DropFields, []string{"header_data", "payload"}) {
 		t.Fatalf("unexpected json.drop_fields contents: %#v", cfg.Encoder.JSON.DropFields)
 	}
 }
