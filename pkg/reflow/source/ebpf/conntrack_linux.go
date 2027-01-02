@@ -5,6 +5,9 @@ package ebpf
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net/netip"
 	"os"
 	"strconv"
@@ -12,7 +15,10 @@ import (
 	"time"
 )
 
-const conntrackRefreshInterval = 2 * time.Second
+const (
+	conntrackRefreshInterval = 2 * time.Second
+	conntrackMaxRetryDelay   = 30 * time.Second
+)
 
 var defaultConntrackPaths = []string{
 	"/proc/net/nf_conntrack",
@@ -20,9 +26,10 @@ var defaultConntrackPaths = []string{
 }
 
 type conntrackTracker struct {
-	path     string
-	lastLoad time.Time
-	entries  map[conntrackTuple]conntrackMetadata
+	path       string
+	nextLoad   time.Time
+	retryDelay time.Duration
+	entries    map[conntrackTuple]conntrackMetadata
 }
 
 type conntrackTuple struct {
@@ -51,10 +58,7 @@ type conntrackMetadata struct {
 }
 
 func newConntrackTracker(path string) *conntrackTracker {
-	return &conntrackTracker{
-		path:    path,
-		entries: make(map[conntrackTuple]conntrackMetadata),
-	}
+	return &conntrackTracker{path: path}
 }
 
 func (t *conntrackTracker) Lookup(frame []byte) (conntrackMetadata, bool) {
@@ -65,7 +69,7 @@ func (t *conntrackTracker) Lookup(frame []byte) (conntrackMetadata, bool) {
 	if !ok {
 		return conntrackMetadata{}, false
 	}
-	if time.Since(t.lastLoad) >= conntrackRefreshInterval {
+	if !time.Now().Before(t.nextLoad) {
 		t.refresh()
 	}
 	meta, ok := t.entries[tuple]
@@ -73,28 +77,36 @@ func (t *conntrackTracker) Lookup(frame []byte) (conntrackMetadata, bool) {
 }
 
 func (t *conntrackTracker) refresh() {
-	t.lastLoad = time.Now()
-	entries, ok := loadConntrackEntries(t.path)
-	if ok {
-		t.entries = entries
+	entries, err := loadConntrackEntries(t.path)
+	t.entries = entries
+	if err != nil {
+		if t.retryDelay == 0 {
+			slog.Warn("eBPF conntrack enrichment unavailable; retrying", "error", err)
+		}
+		t.retryDelay = min(conntrackMaxRetryDelay, max(conntrackRefreshInterval, 2*t.retryDelay))
+		t.nextLoad = time.Now().Add(t.retryDelay)
+		return
 	}
+	if t.retryDelay > 0 {
+		slog.Info("eBPF conntrack cache refreshed")
+	}
+	t.retryDelay = 0
+	t.nextLoad = time.Now().Add(conntrackRefreshInterval)
 }
 
-func loadConntrackEntries(path string) (map[conntrackTuple]conntrackMetadata, bool) {
-	paths := []string{path}
-	if path == "" {
-		paths = defaultConntrackPaths
+func loadConntrackEntries(path string) (map[conntrackTuple]conntrackMetadata, error) {
+	if path != "" {
+		return loadConntrackPath(path)
 	}
-	for _, candidate := range paths {
-		if candidate == "" {
-			continue
-		}
+	var loadErr error
+	for _, candidate := range defaultConntrackPaths {
 		entries, err := loadConntrackPath(candidate)
 		if err == nil {
-			return entries, true
+			return entries, nil
 		}
+		loadErr = errors.Join(loadErr, err)
 	}
-	return nil, false
+	return nil, loadErr
 }
 
 func loadConntrackPath(path string) (map[conntrackTuple]conntrackMetadata, error) {
@@ -110,7 +122,7 @@ func loadConntrackPath(path string) (map[conntrackTuple]conntrackMetadata, error
 		registerConntrackLine(entries, scanner.Text())
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 	return entries, nil
 }

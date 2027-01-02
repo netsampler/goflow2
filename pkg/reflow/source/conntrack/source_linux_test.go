@@ -5,14 +5,14 @@ package conntrack
 import (
 	"context"
 	"encoding/binary"
-	"github.com/netsampler/goflow2/v3/pkg/reflow/config"
-	"github.com/netsampler/goflow2/v3/pkg/reflow/event"
-	"golang.org/x/sys/unix"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/netsampler/goflow2/v3/pkg/reflow/config"
+	"github.com/netsampler/goflow2/v3/pkg/reflow/event"
 	"github.com/netsampler/goflow2/v3/pkg/reflow/source/netlinkcapture"
+	"golang.org/x/sys/unix"
 )
 
 func encodeTuple(t Tuple) []byte {
@@ -28,23 +28,39 @@ func encodeTuple(t Tuple) []byte {
 	return append(netlinkcapture.Attribute(1, ip), netlinkcapture.Attribute(2, proto)...)
 }
 
-func TestNetlinkNATEntryLifecycle(t *testing.T) {
-	e := fixtureEntry()
+// EncodeTestEntry exposes the existing fixture encoding to the pipeline test.
+func EncodeTestEntry(e Entry, sequence uint32) netlinkcapture.Message {
 	data := []byte{2, 0, 0, 0}
 	data = append(data, netlinkcapture.Attribute(1, encodeTuple(e.Original))...)
 	data = append(data, netlinkcapture.Attribute(2, encodeTuple(e.Reply))...)
 	id := make([]byte, 4)
 	binary.BigEndian.PutUint32(id, e.ID)
 	data = append(data, netlinkcapture.Attribute(12, id)...)
+	return netlinkcapture.Message{Sequence: sequence, Type: 0x100, Data: data}
+}
+
+type TestNetlinkConn = netlinkConn
+
+// NewTestSource can exercise socket failures without kernel privileges.
+func NewTestSource(open func() (TestNetlinkConn, error)) *Source {
+	return newSource(config.SourceConfig{Conntrack: config.ConntrackSourceConfig{
+		Name: "router", MaxEntries: 8, ResyncIntervalMS: 30000,
+	}}, func(config.ConntrackSourceConfig) (netlinkConn, error) { return open() })
+}
+
+func TestNetlinkNATEntryLifecycle(t *testing.T) {
+	e := fixtureEntry()
+	msg := EncodeTestEntry(e, 0)
 	s := &Source{cache: NewCache(8)}
-	_, deleted, ok, err := s.apply(netlinkcapture.Message{Type: 0x100, Data: data})
+	_, deleted, ok, err := s.apply(msg)
 	if err != nil || !ok || deleted {
 		t.Fatalf("new conntrack record: ok=%v deleted=%v err=%v", ok, deleted, err)
 	}
 	if match, ok := s.cache.Lookup(e.Reply.Reverse()); !ok || match.Entry.ID != 42 {
 		t.Fatalf("translated tuple unavailable: %+v %v", match, ok)
 	}
-	_, deleted, ok, err = s.apply(netlinkcapture.Message{Type: 0x102, Data: data})
+	msg.Type = 0x102
+	_, deleted, ok, err = s.apply(msg)
 	if err != nil || !ok || !deleted {
 		t.Fatalf("destroy conntrack record: ok=%v deleted=%v err=%v", ok, deleted, err)
 	}
@@ -108,22 +124,24 @@ func TestKernelConntrackSnapshotAndDestroy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
-	if _, ok := s.cache.Lookup(e.Original); !ok {
-		t.Fatal("initial kernel dump omitted inserted connection")
-	}
 	done := make(chan error, 1)
 	go func() { done <- s.Start(ctx, func(*event.Event) error { return nil }) }()
-	ack(0x102, 0)
-	for {
-		if _, ok := s.cache.Lookup(e.Original); !ok {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("kernel destroy event did not remove cache entry")
-		case <-time.After(10 * time.Millisecond):
+	waitForMapping := func(want bool) {
+		t.Helper()
+		for {
+			if _, ok := s.cache.Lookup(e.Original); ok == want {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("conntrack mapping did not reach present=%t", want)
+			case <-time.After(10 * time.Millisecond):
+			}
 		}
 	}
+	waitForMapping(true)
+	ack(0x102, 0)
+	waitForMapping(false)
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)

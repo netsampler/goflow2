@@ -58,3 +58,23 @@ func TestCacheMatchesBothSidesOfNAT(t *testing.T) {
 		t.Fatal("destroy did not remove translated aliases")
 	}
 }
+
+func TestCacheWithholdsMappingsUntilResynchronized(t *testing.T) {
+	e := fixtureEntry()
+	c := NewCache(8)
+	c.Upsert(e)
+	c.invalidate()
+	if _, ok := c.Lookup(e.Reply.Reverse()); ok {
+		t.Fatal("invalidated cache returned a stale mapping")
+	}
+
+	c.BeginSnapshot()
+	c.Upsert(e)
+	if _, ok := c.Lookup(e.Reply.Reverse()); ok {
+		t.Fatal("cache returned a mapping from an incomplete snapshot")
+	}
+	c.EndSnapshot()
+	if m, ok := c.Lookup(e.Reply.Reverse()); !ok || m.Entry.ID != e.ID {
+		t.Fatalf("completed snapshot did not restore the mapping: %+v", m)
+	}
+}

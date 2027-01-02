@@ -2,8 +2,8 @@
 
 The native Linux platform build supports an independent `conntrack` input. It
 owns a local Netlink subscription and a bounded cache which other packet inputs
-can use after tuple decoding. The input performs an initial dump before ReFlow
-starts processing packets, consumes NEW/UPDATE/DESTROY notifications, and resyncs
+can use after tuple decoding. The input performs its initial dump alongside
+packet capture, consumes NEW/UPDATE/DESTROY notifications, and resyncs
 periodically. Connections created before subscription can lack kernel event
 extensions when `nf_conntrack_events=2`; periodic dumps reconcile these entries
 even if no destroy event is delivered. It requires `CAP_NET_ADMIN` in ReFlow's network namespace and
@@ -33,6 +33,12 @@ processor:
       input: router
       tuple_view: pre_nat
 ```
+
+`receive_buffer` sets the Netlink socket's requested receive buffer in bytes
+and defaults to 4 MiB. Linux caps the request at `net.core.rmem_max`. ReFlow
+reads back the socket setting and warns if the effective request is smaller.
+Set the host limit at least as high as the requested size before opening the
+socket. Linux socket diagnostics report twice the requested size for accounting.
 
 This is an excerpt to merge with the existing aggregator, encoder and sink
 configuration. Keep NAT fields in aggregation and export, for example with the
@@ -74,10 +80,45 @@ and capacity evictions. They need an output that retains controls (such as JSON)
 to be visible downstream. `emit_events: true` also emits lifecycle records of
 kind `conntrack` on the ordinary pipeline; these have no packet/byte totals and
 should be routed independently of packet flow aggregation. Netlink receive loss
-invalidates the cache and triggers a fresh dump; a failed resync stops the input
-rather than continuing with uncertain mappings.
+invalidates the cache immediately and triggers a fresh dump. ReFlow logs dump
+failures and retries with exponential backoff from one second up to 30 seconds.
+If the subscription cannot be opened or its socket fails, ReFlow retries with a
+fresh socket and rebuilds the cache. During startup and recovery, packet
+sources keep exporting observed tuples while the cache is unavailable. NAT
+enrichment resumes when a complete dump reconciles the cache.
 
-The older eBPF-only `/proc` enrichment remains available for compatibility. When
-a shared input is bound, the shared lookup supplies NAT mapping for matching
-packet networks instead of the legacy derivation. Set eBPF `conntrack: false`
-when using the shared input to avoid the old source doing redundant table scans.
+Live events update the cache as they arrive. The `resync_interval_ms` timer
+starts after each successful dump and schedules the next full-table check.
+A receive overflow between dumps triggers an immediate resync unless a retry
+is already scheduled.
+
+```mermaid
+flowchart TD
+    Startup["ReFlow starts"] --> Open["Open and subscribe to Netlink"]
+    Open -->|Subscribed| Dump["Read full conntrack table"]
+    Open -->|Open or subscribe error| Reconnect["Invalidate cache and back off"]
+    Reconnect -->|Open a fresh socket| Open
+
+    Dump -->|Success| Cache["NAT cache ready"]
+    Dump -->|Success| Live["Read live Netlink events"]
+    Dump -->|"ENOBUFS, EBUSY, timeout, or interrupted dump"| Retry["Invalidate cache and back off"]
+    Retry -->|Reuse socket| Dump
+    Dump -->|Other dump errors| Reconnect
+
+    Live -->|"NEW / UPDATE / DESTROY"| Cache
+    Live -->|"Scheduled deadline (30 seconds by default)"| Dump
+    Live -->|"Receive overflow (ENOBUFS)"| Reset["Invalidate cache"]
+    Reset -->|Resync now or keep pending retry| Dump
+    Live -->|Other read or decode errors| Reconnect
+
+    Packet["Captured packet"] --> Lookup{"Confirmed NAT mapping?"}
+    Cache -.-> Lookup
+    Lookup -->|Yes| Enriched["Export with NAT enrichment"]
+    Lookup -->|No| Observed["Export observed IPs and ports"]
+```
+
+The older eBPF-only `/proc` enrichment remains available for compatibility. If
+a table read fails, ReFlow logs the error, clears the cache, and retries while
+capture continues. A successful read replaces the cache. A bound shared input
+supplies NAT mappings for matching packet networks. Set eBPF `conntrack: false`
+when using the shared input to avoid redundant table scans.

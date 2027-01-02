@@ -61,6 +61,7 @@ type Cache struct {
 	order                   *list.List
 	limit                   int
 	generation              uint64
+	unavailable             bool
 	hits, misses, evictions atomic.Uint64
 }
 
@@ -121,7 +122,11 @@ func (c *Cache) DeleteEntry(entry Entry) {
 
 func (c *Cache) Lookup(tuple Tuple) (Match, bool) {
 	c.mu.RLock()
-	m, ok := c.aliases[tuple]
+	var m Match
+	var ok bool
+	if !c.unavailable {
+		m, ok = c.aliases[tuple]
+	}
 	c.mu.RUnlock()
 	if ok && !m.Entry.Expires.IsZero() && time.Now().After(m.Entry.Expires) {
 		ok = false
@@ -145,10 +150,25 @@ func (c *Cache) EndSnapshot() {
 			c.remove(key)
 		}
 	}
+	c.unavailable = false
 }
+
+// invalidate discards mappings and disables lookups until a complete dump
+// reconciles the cache. Events and partial dumps can still populate it.
+func (c *Cache) invalidate() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unavailable = true
+	c.clear()
+}
+
 func (c *Cache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.clear()
+}
+
+func (c *Cache) clear() {
 	clear(c.entries)
 	clear(c.aliases)
 	c.order.Init()

@@ -17,40 +17,63 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Source owns the event subscription, initial dump, and bounded lookup cache.
+const (
+	initialRetryDelay = time.Second
+	maxRetryDelay     = 30 * time.Second
+)
+
+var errDumpInterrupted = errors.New("conntrack dump interrupted")
+
+type netlinkConn interface {
+	Send(typ, flags uint16, payload []byte) (uint32, error)
+	Read(context.Context) ([]netlinkcapture.Message, error)
+	Close() error
+}
+
+// Source owns the event subscription, snapshots, and bounded lookup cache.
 type Source struct {
-	cfg   config.SourceConfig
-	conn  *netlinkcapture.Conn
-	cache *Cache
+	cfg      config.SourceConfig
+	cache    *Cache
+	openConn func(config.ConntrackSourceConfig) (netlinkConn, error)
+	closed   context.Context
+	stop     context.CancelFunc
 }
 
 func New(cfg config.SourceConfig) (*Source, error) {
 	if err := config.NormalizeConntrackSource(&cfg); err != nil {
 		return nil, err
 	}
-	s := &Source{cfg: cfg, conn: netlinkcapture.NewConn(), cache: NewCache(cfg.Conntrack.MaxEntries)}
-	if err := s.conn.Open(unix.NETLINK_NETFILTER, cfg.Conntrack.ReceiveBuffer); err != nil {
+	return newSource(cfg, openConntrack), nil
+}
+
+func newSource(cfg config.SourceConfig, open func(config.ConntrackSourceConfig) (netlinkConn, error)) *Source {
+	closed, stop := context.WithCancel(context.Background())
+	return &Source{cfg: cfg, cache: NewCache(cfg.Conntrack.MaxEntries), openConn: open, closed: closed, stop: stop}
+}
+
+func openConntrack(cfg config.ConntrackSourceConfig) (netlinkConn, error) {
+	conn := netlinkcapture.NewConn()
+	if err := conn.Open(unix.NETLINK_NETFILTER, cfg.ReceiveBuffer); err != nil {
 		return nil, fmt.Errorf("open conntrack netlink: %w", err)
 	}
 	for _, group := range []uint32{1, 2, 3} {
-		if err := s.conn.Join(group); err != nil {
-			_ = s.Close()
+		if err := conn.Join(group); err != nil {
+			_ = conn.Close()
 			return nil, fmt.Errorf("subscribe conntrack group %d (requires CAP_NET_ADMIN): %w", group, err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := s.snapshot(ctx); err != nil {
-		_ = s.Close()
-		return nil, fmt.Errorf("initial conntrack dump: %w", err)
+	// Linux reports twice the requested receive buffer for socket accounting.
+	if size, err := unix.GetsockoptInt(conn.FD(), unix.SOL_SOCKET, unix.SO_RCVBUF); err == nil && size/2 < cfg.ReceiveBuffer {
+		slog.Warn("conntrack receive buffer capped by Linux", "input", cfg.Name,
+			"requested_bytes", cfg.ReceiveBuffer, "effective_bytes", size/2)
 	}
-	return s, nil
+	return conn, nil
 }
 
 func (s *Source) Name() string  { return s.cfg.Conntrack.Name }
 func (s *Source) Cache() *Cache { return s.cache }
 func (s *Source) Zone() uint16  { return s.cfg.Conntrack.Zone }
-func (s *Source) Close() error  { return s.conn.Close() }
+func (s *Source) Close() error  { s.stop(); return nil }
 
 func (s *Source) metadata() event.SourceMetadata {
 	m := event.SourceMetadata{Network: "conntrack", Address: s.Name(), Type: "conntrack"}
@@ -66,38 +89,102 @@ func (s *Source) InitEvents() ([]*event.Event, error) {
 
 // Start never performs work on a packet reader. Snapshot reconciliation and
 // multicast updates share this reader, so no global state or external daemon is needed.
-func (s *Source) Start(ctx context.Context, emit func(*event.Event) error) error {
-	next := time.Now().Add(time.Duration(s.cfg.Conntrack.ResyncIntervalMS) * time.Millisecond)
+func (s *Source) Start(parent context.Context, emit func(*event.Event) error) error {
+	if s.closed.Err() != nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	stop := context.AfterFunc(s.closed, cancel)
+	defer stop()
+
+	s.cache.invalidate()
+	defer s.cache.invalidate()
+	interval := time.Duration(s.cfg.Conntrack.ResyncIntervalMS) * time.Millisecond
+	next := time.Now()
+	var retryDelay time.Duration
+	var conn netlinkConn
+	disconnect := func() {
+		if conn != nil {
+			_ = conn.Close()
+			conn = nil
+		}
+	}
+	defer disconnect()
+	retry := func(err error, reconnect bool) {
+		s.cache.invalidate()
+		if reconnect {
+			disconnect()
+		}
+		retryDelay = min(maxRetryDelay, max(initialRetryDelay, 2*retryDelay))
+		next = time.Now().Add(retryDelay)
+		slog.Warn("conntrack enrichment unavailable; retrying",
+			"input", s.Name(), "error", err, "retry_in", retryDelay)
+	}
 	for ctx.Err() == nil {
+		if conn == nil {
+			if delay := time.Until(next); delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil
+				case <-timer.C:
+				}
+			}
+			opened, err := s.openConn(s.cfg.Conntrack)
+			if err != nil {
+				retry(err, false)
+				continue
+			}
+			conn = opened
+		}
+		if !time.Now().Before(next) {
+			err := s.snapshot(ctx, conn)
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err == nil {
+				if retryDelay > 0 {
+					slog.Info("conntrack cache resynchronized", "input", s.Name())
+				}
+				retryDelay = 0
+				next = time.Now().Add(interval)
+				continue
+			}
+			retry(fmt.Errorf("conntrack dump: %w", err), !canReuseDumpSocket(err))
+			continue
+		}
+
 		readCtx, cancel := context.WithDeadline(ctx, next)
-		messages, err := s.conn.Read(readCtx)
+		messages, err := conn.Read(readCtx)
 		cancel()
 		if errors.Is(err, context.DeadlineExceeded) {
-			if err := s.snapshot(ctx); err != nil {
-				return err
-			}
-			next = time.Now().Add(time.Duration(s.cfg.Conntrack.ResyncIntervalMS) * time.Millisecond)
 			continue
 		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
-			// On receive loss, invalidate stale mappings immediately and rebuild.
 			if errors.Is(err, unix.ENOBUFS) {
-				s.cache.Clear()
-				slog.Warn("conntrack events lost; rebuilding cache", "input", s.Name())
-				if err := s.snapshot(ctx); err != nil {
-					return err
+				s.cache.invalidate()
+				if retryDelay == 0 {
+					slog.Warn("conntrack events lost; rebuilding cache", "input", s.Name(), "error", err)
+					next = time.Now()
 				}
 				continue
 			}
-			return err
+			retry(fmt.Errorf("receive conntrack events: %w", err), true)
+			continue
 		}
 		for _, msg := range messages {
+			if msg.Sequence != 0 {
+				continue // A reply from a previous dump, not a multicast event.
+			}
 			e, deleted, ok, err := s.apply(msg)
 			if err != nil {
-				return err
+				retry(fmt.Errorf("decode conntrack event: %w", err), true)
+				break
 			}
 			if ok && s.cfg.Conntrack.EmitEvents {
 				fields := tupleFields(e.Original)
@@ -117,14 +204,21 @@ func (s *Source) Start(ctx context.Context, emit func(*event.Event) error) error
 	return nil
 }
 
+func canReuseDumpSocket(err error) bool {
+	// EBUSY can occur while the kernel is finishing the previous dump. Keep
+	// reading during backoff so its remaining replies can be drained.
+	return errors.Is(err, unix.ENOBUFS) || errors.Is(err, unix.EBUSY) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errDumpInterrupted)
+}
+
 func tupleFields(t Tuple) map[string]any {
 	return map[string]any{"src_addr": t.Src.String(), "dst_addr": t.Dst.String(), "src_port": t.SrcPort, "dst_port": t.DstPort, "proto": t.Protocol, "conntrack_zone": t.Zone}
 }
 
-func (s *Source) snapshot(parent context.Context) error {
+func (s *Source) snapshot(parent context.Context, conn netlinkConn) error {
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
-	seq, err := s.conn.Send(0x101, unix.NLM_F_REQUEST|unix.NLM_F_DUMP, []byte{unix.AF_INET, 0, 0, 0})
+	seq, err := conn.Send(0x101, unix.NLM_F_REQUEST|unix.NLM_F_DUMP, []byte{unix.AF_INET, 0, 0, 0})
 	if err != nil {
 		return err
 	}
@@ -135,24 +229,24 @@ func (s *Source) snapshot(parent context.Context) error {
 	}
 	updates := make(map[Tuple]update)
 	for {
-		messages, err := s.conn.Read(ctx)
+		messages, err := conn.Read(ctx)
 		if err != nil {
-			s.cache.Clear()
-			return fmt.Errorf("conntrack dump: %w", err)
+			return err
 		}
 		done := false
 		for _, msg := range messages {
-			if msg.Sequence == seq && msg.Type == unix.NLMSG_DONE {
-				if msg.Flags&unix.NLM_F_DUMP_INTR != 0 {
-					s.cache.Clear()
-					return fmt.Errorf("conntrack dump interrupted")
-				}
-				done = true
+			if msg.Sequence != 0 && msg.Sequence != seq {
 				continue
 			}
+			if msg.Sequence == seq && msg.Flags&unix.NLM_F_DUMP_INTR != 0 {
+				return errDumpInterrupted
+			}
 			if err := messageError(msg); err != nil {
-				s.cache.Clear()
 				return err
+			}
+			if msg.Sequence == seq && msg.Type == unix.NLMSG_DONE {
+				done = true
+				continue
 			}
 			e, deleted, ok, err := parseEntry(msg, s.cfg.Conntrack.Zone)
 			if err != nil {
@@ -199,7 +293,7 @@ func (s *Source) apply(msg netlinkcapture.Message) (Entry, bool, bool, error) {
 	return e, deleted, ok, err
 }
 func messageError(msg netlinkcapture.Message) error {
-	if msg.Type == unix.NLMSG_ERROR && len(msg.Data) >= 4 {
+	if (msg.Type == unix.NLMSG_ERROR || msg.Type == unix.NLMSG_DONE) && len(msg.Data) >= 4 {
 		if code := int32(binary.NativeEndian.Uint32(msg.Data)); code != 0 {
 			return unix.Errno(-code)
 		}
