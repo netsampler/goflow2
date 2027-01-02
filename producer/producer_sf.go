@@ -135,7 +135,7 @@ func ParseEthernetHeader(flowMessage *flowmessage.FlowMessage, data []byte, conf
 				identification = binary.BigEndian.Uint16(data[offset+4 : offset+6])
 				fragOffset = binary.BigEndian.Uint16(data[offset+6:offset+8]) & 8191
 
-				offset += 20
+				offset += max(int(data[offset]&0x0f)*4, 20)
 			}
 		} else if etherType[0] == 0x86 && etherType[1] == 0xdd { // IPv6
 			if len(data) >= offset+40 {
