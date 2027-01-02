@@ -87,6 +87,29 @@ fresh socket and rebuilds the cache. During startup and recovery, packet
 sources keep exporting observed tuples while the cache is unavailable. NAT
 enrichment resumes when a complete dump reconciles the cache.
 
+Live events update the cache as they arrive. The `resync_interval_ms` timer
+starts after each successful dump and schedules the next full-table check.
+
+```mermaid
+flowchart TD
+    Startup["ReFlow starts"] --> Dump["Read full conntrack table"]
+    Dump -->|Success| Cache["NAT cache ready"]
+    Dump -->|Success| Timer["Wait 30 seconds by default"]
+    Timer --> Dump
+
+    Live["Live Netlink events"] -->|"NEW / UPDATE / DESTROY"| Cache
+
+    Dump -->|Transient failure| Retry["Invalidate cache and back off"]
+    Retry --> Dump
+    Live -->|Receive overflow| Reset["Invalidate cache and resync now"]
+    Reset --> Dump
+
+    Packet["Captured packet"] --> Lookup{"Confirmed NAT mapping?"}
+    Cache -.-> Lookup
+    Lookup -->|Yes| Enriched["Export with NAT enrichment"]
+    Lookup -->|No| Observed["Export observed IPs and ports"]
+```
+
 For the shared Netlink input, `conntrack.stale_cache_grace_ms` optionally exposes
 last-known mappings after a receive or resync failure. For example, set it to
 `2000` for a two-second grace period. The default `0` disables stale hints. The
