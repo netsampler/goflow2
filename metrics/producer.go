@@ -1,13 +1,14 @@
 package metrics
 
 import (
+	"fmt"
 	"net/netip"
 
-	"github.com/netsampler/goflow2/v2/decoders/netflow"
-	"github.com/netsampler/goflow2/v2/decoders/netflowlegacy"
-	"github.com/netsampler/goflow2/v2/decoders/sflow"
-	"github.com/netsampler/goflow2/v2/producer"
-	"github.com/netsampler/goflow2/v2/producer/proto"
+	"github.com/netsampler/goflow2/v3/decoders/netflow"
+	"github.com/netsampler/goflow2/v3/decoders/netflowlegacy"
+	"github.com/netsampler/goflow2/v3/decoders/sflow"
+	"github.com/netsampler/goflow2/v3/producer"
+	"github.com/netsampler/goflow2/v3/producer/proto"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -18,10 +19,10 @@ type PromProducerWrapper struct {
 }
 
 // Produce forwards to the wrapped producer and updates metrics.
-func (p *PromProducerWrapper) Produce(msg interface{}, args *producer.ProduceArgs) ([]producer.ProducerMessage, error) {
+func (p *PromProducerWrapper) Produce(msg producer.DecodedPacket, args *producer.ProduceArgs) ([]producer.ProducerMessage, error) {
 	flowMessageSet, err := p.wrapped.Produce(msg, args)
 	if err != nil {
-		return flowMessageSet, err
+		return flowMessageSet, fmt.Errorf("metrics producer: %w", err)
 	}
 	key := args.Src.Addr().Unmap().String()
 	var nfvariant bool
@@ -133,7 +134,7 @@ func (p *PromProducerWrapper) Produce(msg interface{}, args *producer.ProduceArg
 		}
 	}
 
-	return flowMessageSet, err
+	return flowMessageSet, nil
 }
 
 // Close forwards Close to the wrapped producer.

@@ -2,133 +2,122 @@ package netflow
 
 import (
 	"bytes"
-	"encoding/binary"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func buildIPFIXMessage(obsDomainId uint32, sets []byte) []byte {
-	var buf bytes.Buffer
-	_ = binary.Write(&buf, binary.BigEndian, uint16(10))
-	_ = binary.Write(&buf, binary.BigEndian, uint16(16+len(sets)))
-	_ = binary.Write(&buf, binary.BigEndian, uint32(0))
-	_ = binary.Write(&buf, binary.BigEndian, uint32(0))
-	_ = binary.Write(&buf, binary.BigEndian, obsDomainId)
-	_, _ = buf.Write(sets)
-	return buf.Bytes()
+type testTemplateStore struct {
+	mu        sync.RWMutex
+	templates map[string]FlowBaseTemplateSet
 }
 
-func buildSet(setId uint16, records []byte) []byte {
-	var buf bytes.Buffer
-	_ = binary.Write(&buf, binary.BigEndian, setId)
-	_ = binary.Write(&buf, binary.BigEndian, uint16(4+len(records)))
-	_, _ = buf.Write(records)
-	return buf.Bytes()
-}
-
-func buildOptionsTemplateRecord(templateId, fieldCount, scopeFieldCount uint16, fields []byte) []byte {
-	var buf bytes.Buffer
-	_ = binary.Write(&buf, binary.BigEndian, templateId)
-	_ = binary.Write(&buf, binary.BigEndian, fieldCount)
-	_ = binary.Write(&buf, binary.BigEndian, scopeFieldCount)
-	_, _ = buf.Write(fields)
-	return buf.Bytes()
-}
-
-func buildEnterpriseFieldSpecifier(ie uint16, length uint16, pen uint32) []byte {
-	var buf bytes.Buffer
-	_ = binary.Write(&buf, binary.BigEndian, ie|0x8000)
-	_ = binary.Write(&buf, binary.BigEndian, length)
-	_ = binary.Write(&buf, binary.BigEndian, pen)
-	return buf.Bytes()
-}
-
-func buildTemplateWithdrawalRecord(templateId uint16) []byte {
-	var buf bytes.Buffer
-	_ = binary.Write(&buf, binary.BigEndian, templateId)
-	_ = binary.Write(&buf, binary.BigEndian, uint16(0))
-	return buf.Bytes()
-}
-
-func TestDecodeIPFIXOptionsTemplateEnterpriseBitCleared(t *testing.T) {
-	scopeField := buildEnterpriseFieldSpecifier(1, 4, 9)
-	optionField := buildEnterpriseFieldSpecifier(2, 4, 9)
-	record := buildOptionsTemplateRecord(256, 2, 1, append(scopeField, optionField...))
-	sets := buildSet(3, record)
-	message := buildIPFIXMessage(123, sets)
-
-	templates := CreateTemplateSystem()
-	var packet IPFIXPacket
-	err := DecodeMessageVersion(bytes.NewBuffer(message), templates, nil, &packet)
-	assert.NoError(t, err)
-	assert.Len(t, packet.FlowSets, 1)
-
-	optionsSet, ok := packet.FlowSets[0].(IPFIXOptionsTemplateFlowSet)
-	assert.True(t, ok)
-	if !ok || len(optionsSet.Records) == 0 {
-		t.Fatalf("expected options template records")
-	}
-
-	recordDecoded := optionsSet.Records[0]
-	if assert.Len(t, recordDecoded.Scopes, 1) {
-		assert.True(t, recordDecoded.Scopes[0].PenProvided)
-		assert.Equal(t, uint16(1), recordDecoded.Scopes[0].Type)
-		assert.Equal(t, uint32(9), recordDecoded.Scopes[0].Pen)
-	}
-	if assert.Len(t, recordDecoded.Options, 1) {
-		assert.True(t, recordDecoded.Options[0].PenProvided)
-		assert.Equal(t, uint16(2), recordDecoded.Options[0].Type)
-		assert.Equal(t, uint32(9), recordDecoded.Options[0].Pen)
+func newTestTemplateStore() *testTemplateStore {
+	return &testTemplateStore{
+		templates: make(map[string]FlowBaseTemplateSet),
 	}
 }
 
-func TestDecodeIPFIXOptionsTemplateWithdrawalAll(t *testing.T) {
-	templates := CreateTemplateSystem()
-	optionsTemplate := IPFIXOptionsTemplateRecord{
-		TemplateId:      256,
-		FieldCount:      2,
-		ScopeFieldCount: 1,
-		Scopes:          []Field{{Type: 1, Length: 4}},
-		Options:         []Field{{Type: 2, Length: 4}},
+func (s *testTemplateStore) AddTemplate(ctx FlowContext, version uint16, obsDomainId uint32, templateId uint16, template interface{}) (TemplateStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := templateKey(version, obsDomainId, templateId)
+	bucket := s.templates[ctx.RouterKey]
+	if bucket == nil {
+		bucket = make(FlowBaseTemplateSet)
+		s.templates[ctx.RouterKey] = bucket
 	}
-	assert.NoError(t, templates.AddTemplate(10, 42, 256, optionsTemplate))
-	optionsTemplate.TemplateId = 257
-	assert.NoError(t, templates.AddTemplate(10, 42, 257, optionsTemplate))
-	assert.NoError(t, templates.AddTemplate(10, 42, 300, TemplateRecord{TemplateId: 300, FieldCount: 1}))
-
-	withdrawalRecord := buildTemplateWithdrawalRecord(3)
-	message := buildIPFIXMessage(42, buildSet(3, withdrawalRecord))
-	var packet IPFIXPacket
-	err := DecodeMessageVersion(bytes.NewBuffer(message), templates, nil, &packet)
-	assert.NoError(t, err)
-
-	_, err = templates.GetTemplate(10, 42, 256)
-	assert.ErrorIs(t, err, ErrorTemplateNotFound)
-	_, err = templates.GetTemplate(10, 42, 257)
-	assert.ErrorIs(t, err, ErrorTemplateNotFound)
-	_, err = templates.GetTemplate(10, 42, 300)
-	assert.NoError(t, err)
+	if _, ok := bucket[key]; ok {
+		bucket[key] = template
+		return TemplateUpdated, nil
+	}
+	bucket[key] = template
+	return TemplateAdded, nil
 }
 
-func TestDecodeIPFIXTemplateWithdrawalSingle(t *testing.T) {
-	templates := CreateTemplateSystem()
-	assert.NoError(t, templates.AddTemplate(10, 7, 256, TemplateRecord{TemplateId: 256, FieldCount: 1}))
+func (s *testTemplateStore) GetTemplate(ctx FlowContext, version uint16, obsDomainId uint32, templateId uint16) (interface{}, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	key := templateKey(version, obsDomainId, templateId)
+	if bucket, ok := s.templates[ctx.RouterKey]; ok {
+		if tpl, ok := bucket[key]; ok {
+			return tpl, nil
+		}
+	}
+	return nil, ErrorTemplateNotFound
+}
 
-	var record bytes.Buffer
-	_ = binary.Write(&record, binary.BigEndian, uint16(256))
-	_ = binary.Write(&record, binary.BigEndian, uint16(0))
-	message := buildIPFIXMessage(7, buildSet(2, record.Bytes()))
+func (s *testTemplateStore) RemoveTemplate(ctx FlowContext, version uint16, obsDomainId uint32, templateId uint16) (interface{}, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := templateKey(version, obsDomainId, templateId)
+	bucket, ok := s.templates[ctx.RouterKey]
+	if !ok {
+		return nil, false, ErrorTemplateNotFound
+	}
+	if tpl, ok := bucket[key]; ok {
+		delete(bucket, key)
+		return tpl, true, nil
+	}
+	return nil, false, ErrorTemplateNotFound
+}
+
+func (s *testTemplateStore) GetAll() map[string]FlowBaseTemplateSet {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]FlowBaseTemplateSet, len(s.templates))
+	for k, v := range s.templates {
+		cp := make(FlowBaseTemplateSet, len(v))
+		for kk, vv := range v {
+			cp[kk] = vv
+		}
+		out[k] = cp
+	}
+	return out
+}
+
+func (s *testTemplateStore) Start() {}
+func (s *testTemplateStore) Close() {}
+
+func TestDecodeIPFIXPreservesTemplatesOnWithdrawal(t *testing.T) {
+	const domainID = 42
+	store := newTestTemplateStore()
+	ctx := FlowContext{RouterKey: "router1"}
+	message := []byte{
+		0x00, 0x0a, 0x00, 0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, domainID,
+		0x00, 0x02, 0x00, 0x10, // Template Set
+		0x01, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x04, // Template 256
+		0x01, 0x00, 0x00, 0x00, // Withdraw template 256
+		0x00, 0x03, 0x00, 0x24, // Options Template Set
+		0x01, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x01, 0x00, 0x04, 0x00, 0x02, 0x00, 0x04, // Template 257
+		0x00, 0x03, 0x00, 0x00, // Withdraw all Options Templates
+		0x01, 0x02, 0x00, 0x02, 0x00, 0x01, 0x00, 0x01, 0x00, 0x04, 0x00, 0x02, 0x00, 0x04, // Template 258
+	}
 
 	var packet IPFIXPacket
-	err := DecodeMessageVersion(bytes.NewBuffer(message), templates, nil, &packet)
-	assert.NoError(t, err)
-	_, err = templates.GetTemplate(10, 7, 256)
-	assert.ErrorIs(t, err, ErrorTemplateNotFound)
+	require.NoError(t, DecodeMessageVersion(bytes.NewBuffer(message), store, ctx, nil, &packet))
+	flowTemplate, err := store.GetTemplate(ctx, 10, domainID, 256)
+	require.NoError(t, err)
+	require.Equal(t, TemplateRecord{TemplateId: 256, FieldCount: 1, Fields: []Field{{Type: 8, Length: 4}}}, flowTemplate)
+
+	for _, id := range []uint16{257, 258} {
+		optionsTemplate, err := store.GetTemplate(ctx, 10, domainID, id)
+		require.NoError(t, err)
+		require.Equal(t, IPFIXOptionsTemplateRecord{
+			TemplateId:      id,
+			FieldCount:      2,
+			ScopeFieldCount: 1,
+			Scopes:          []Field{{Type: 1, Length: 4}},
+			Options:         []Field{{Type: 2, Length: 4}},
+		}, optionsTemplate)
+	}
 }
 
 func TestDecodeNetFlowV9(t *testing.T) {
-	templates := CreateTemplateSystem()
+	store := newTestTemplateStore()
+	ctx := FlowContext{RouterKey: "router1"}
 
 	// Decode a template
 	template := []byte{
@@ -143,7 +132,7 @@ func TestDecodeNetFlowV9(t *testing.T) {
 	}
 	buf := bytes.NewBuffer(template)
 	var decNfv9 NFv9Packet
-	err := DecodeMessageVersion(buf, templates, &decNfv9, nil)
+	err := DecodeMessageVersion(buf, store, ctx, &decNfv9, nil)
 	assert.Nil(t, err)
 	assert.Equal(t,
 		NFv9Packet{
@@ -326,7 +315,7 @@ func TestDecodeNetFlowV9(t *testing.T) {
 	}
 	buf = bytes.NewBuffer(data[:89]) // truncate: we don't want to test for everything
 	decNfv9 = NFv9Packet{}           // reset
-	err = DecodeMessageVersion(buf, templates, &decNfv9, nil)
+	err = DecodeMessageVersion(buf, store, ctx, &decNfv9, nil)
 
 	assert.Nil(t, err)
 	assert.Equal(t,
@@ -532,4 +521,40 @@ func TestDecodeNetFlowV9(t *testing.T) {
             - 22. Unassigned (235): [96 0 0 0]
 `,
 		decNfv9.String())
+}
+
+func TestDecodeNetFlowV9IgnoresTrailingPadding(t *testing.T) {
+	store := newTestTemplateStore()
+	ctx := FlowContext{RouterKey: "router1"}
+
+	packet := []byte{
+		0x00, 0x09, 0x00, 0x17, 0xb3, 0xbf, 0xf6, 0x83, 0x61, 0x8a, 0xa3, 0xa8, 0x32, 0x01, 0xee, 0x98,
+		0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x64, 0x01, 0x04, 0x00, 0x17, 0x00, 0x02, 0x00, 0x04,
+		0x00, 0x01, 0x00, 0x04, 0x00, 0x08, 0x00, 0x04, 0x00, 0x0c, 0x00, 0x04, 0x00, 0x0a, 0x00, 0x04,
+		0x00, 0x0e, 0x00, 0x04, 0x00, 0x15, 0x00, 0x04, 0x00, 0x16, 0x00, 0x04, 0x00, 0x07, 0x00, 0x02,
+		0x00, 0x0b, 0x00, 0x02, 0x00, 0x10, 0x00, 0x04, 0x00, 0x11, 0x00, 0x04, 0x00, 0x12, 0x00, 0x04,
+		0x00, 0x09, 0x00, 0x01, 0x00, 0x0d, 0x00, 0x01, 0x00, 0x04, 0x00, 0x01, 0x00, 0x06, 0x00, 0x01,
+		0x00, 0x05, 0x00, 0x01, 0x00, 0x3d, 0x00, 0x01, 0x00, 0x59, 0x00, 0x01, 0x00, 0x30, 0x00, 0x02,
+		0x00, 0xea, 0x00, 0x04, 0x00, 0xeb, 0x00, 0x04,
+	}
+	for _, n := range []int{1, 8} {
+		var decNfv9 NFv9Packet
+		buf := bytes.NewBuffer(append(packet, make([]byte, n)...))
+		require.NoError(t, DecodeMessageVersion(buf, store, ctx, &decNfv9, nil))
+		require.Len(t, decNfv9.FlowSets, 1)
+		assert.Equal(t, uint16(23), decNfv9.Count)
+		template := decNfv9.FlowSets[0].(TemplateFlowSet)
+		assert.Equal(t, FlowSetHeader{Id: 0, Length: 100}, template.FlowSetHeader)
+		assert.Len(t, template.Records, 1)
+	}
+}
+
+func TestFlowSetPaddingScope(t *testing.T) {
+	// A zero header followed by nonzero data is not v9 padding.
+	_, err := DecodeMessageCommon(bytes.NewBuffer([]byte{0, 0, 0, 0, 1}), nil, FlowContext{}, 0, 0, 9)
+	assert.Error(t, err)
+
+	// IPFIX must still parse every Set inside its declared message length.
+	_, err = DecodeMessageCommon(bytes.NewBuffer(make([]byte, 4)), nil, FlowContext{}, 0, 4, 10)
+	assert.Error(t, err)
 }

@@ -4,21 +4,21 @@ package utils
 import (
 	"bytes"
 	"fmt"
-	"sync"
 
-	"github.com/netsampler/goflow2/v2/decoders/netflow"
-	"github.com/netsampler/goflow2/v2/decoders/netflowlegacy"
-	"github.com/netsampler/goflow2/v2/decoders/sflow"
-	"github.com/netsampler/goflow2/v2/decoders/utils"
-	"github.com/netsampler/goflow2/v2/format"
-	"github.com/netsampler/goflow2/v2/producer"
-	"github.com/netsampler/goflow2/v2/transport"
-	"github.com/netsampler/goflow2/v2/utils/templates"
+	"github.com/netsampler/goflow2/v3/decoders/netflow"
+	"github.com/netsampler/goflow2/v3/decoders/netflowlegacy"
+	"github.com/netsampler/goflow2/v3/decoders/sflow"
+	"github.com/netsampler/goflow2/v3/decoders/utils"
+	"github.com/netsampler/goflow2/v3/format"
+	"github.com/netsampler/goflow2/v3/producer"
+	"github.com/netsampler/goflow2/v3/transport"
+	"github.com/netsampler/goflow2/v3/utils/store/templates"
 )
 
 // FlowPipe describes a flow decoder/formatter pipeline.
 type FlowPipe interface {
 	DecodeFlow(msg interface{}) error
+	Start()
 	Close()
 }
 
@@ -27,7 +27,7 @@ type flowpipe struct {
 	transport transport.TransportInterface
 	producer  producer.ProducerInterface
 
-	netFlowTemplater templates.TemplateSystemGenerator
+	templateStore netflow.ManagedTemplateStore
 }
 
 // PipeConfig wires formatter, transport, and producer dependencies.
@@ -36,7 +36,7 @@ type PipeConfig struct {
 	Transport transport.TransportInterface
 	Producer  producer.ProducerInterface
 
-	NetFlowTemplater templates.TemplateSystemGenerator
+	TemplateStore netflow.ManagedTemplateStore
 }
 
 func (p *flowpipe) formatSend(flowMessageSet []producer.ProducerMessage) error {
@@ -45,11 +45,11 @@ func (p *flowpipe) formatSend(flowMessageSet []producer.ProducerMessage) error {
 		if p.format != nil {
 			key, data, err := p.format.Format(msg)
 			if err != nil {
-				return err
+				return fmt.Errorf("format message: %w", err)
 			}
 			if p.transport != nil {
 				if err = p.transport.Send(key, data); err != nil {
-					return err
+					return fmt.Errorf("send message: %w", err)
 				}
 			}
 			// send to pool for reuse
@@ -63,12 +63,15 @@ func (p *flowpipe) parseConfig(cfg *PipeConfig) {
 	p.format = cfg.Format
 	p.transport = cfg.Transport
 	p.producer = cfg.Producer
-	if cfg.NetFlowTemplater != nil {
-		p.netFlowTemplater = cfg.NetFlowTemplater
+	if cfg.TemplateStore != nil {
+		p.templateStore = cfg.TemplateStore
 	} else {
-		p.netFlowTemplater = templates.DefaultTemplateGenerator
+		p.templateStore = templates.NewTemplateFlowStore()
 	}
 
+}
+
+func (p *flowpipe) Start() {
 }
 
 // SFlowPipe decodes sFlow packets and forwards them to a producer.
@@ -79,9 +82,6 @@ type SFlowPipe struct {
 // NetFlowPipe decodes NetFlow/IPFIX packets and forwards them to a producer.
 type NetFlowPipe struct {
 	flowpipe
-
-	templateslock *sync.RWMutex
-	templates     map[string]netflow.NetFlowTemplateSystem
 }
 
 // PipeMessageError wraps a decode/produce error with source message metadata.
@@ -119,15 +119,17 @@ func (p *SFlowPipe) DecodeFlow(msg interface{}) error {
 
 	var packet sflow.Packet
 	if err := sflow.DecodeMessageVersion(buf, &packet); err != nil {
-		return &PipeMessageError{pkt, err}
+		return &PipeMessageError{pkt, fmt.Errorf("sflow decode: %w", err)}
 	}
 
+	ctx := netflow.FlowContext{RouterKey: pkt.Src.String()}
 	args := producer.ProduceArgs{
-		Src: pkt.Src,
-		Dst: pkt.Dst,
-
-		TimeReceived:   pkt.Received,
+		Src:          pkt.Src,
+		Dst:          pkt.Dst,
+		TimeReceived: pkt.Received,
+		// SamplerAddress is the address used by producers for context.
 		SamplerAddress: pkt.Src.Addr(),
+		FlowContext:    &ctx,
 	}
 	if p.producer == nil {
 		return nil
@@ -135,17 +137,17 @@ func (p *SFlowPipe) DecodeFlow(msg interface{}) error {
 	flowMessageSet, err := p.producer.Produce(&packet, &args)
 	defer p.producer.Commit(flowMessageSet)
 	if err != nil {
-		return &PipeMessageError{pkt, err}
+		return &PipeMessageError{pkt, fmt.Errorf("sflow produce: %w", err)}
 	}
-	return p.formatSend(flowMessageSet)
+	if err := p.formatSend(flowMessageSet); err != nil {
+		return &PipeMessageError{pkt, fmt.Errorf("sflow format/send: %w", err)}
+	}
+	return nil
 }
 
 // NewNetFlowPipe creates a flow pipe configured for NetFlow/IPFIX packets.
 func NewNetFlowPipe(cfg *PipeConfig) *NetFlowPipe {
-	p := &NetFlowPipe{
-		templateslock: &sync.RWMutex{},
-		templates:     make(map[string]netflow.NetFlowTemplateSystem),
-	}
+	p := &NetFlowPipe{}
 	p.parseConfig(cfg)
 	return p
 }
@@ -158,17 +160,8 @@ func (p *NetFlowPipe) DecodeFlow(msg interface{}) error {
 	}
 	buf := bytes.NewBuffer(pkt.Payload)
 
-	key := pkt.Src.String()
-
-	p.templateslock.RLock()
-	templates, ok := p.templates[key]
-	p.templateslock.RUnlock()
-	if !ok {
-		templates = p.netFlowTemplater(key)
-		p.templateslock.Lock()
-		p.templates[key] = templates
-		p.templateslock.Unlock()
-	}
+	ctx := netflow.FlowContext{RouterKey: pkt.Src.String()}
+	templateStore := p.templateStore
 
 	var packetV5 netflowlegacy.PacketNetFlowV5
 	var packetNFv9 netflow.NFv9Packet
@@ -177,23 +170,23 @@ func (p *NetFlowPipe) DecodeFlow(msg interface{}) error {
 	// decode the version
 	var version uint16
 	if err := utils.BinaryDecoder(buf, &version); err != nil {
-		return &PipeMessageError{pkt, err}
+		return &PipeMessageError{pkt, fmt.Errorf("netflow version: %w", err)}
 	}
 	switch version {
 	case 5:
 		packetV5.Version = 5
 		if err := netflowlegacy.DecodeMessage(buf, &packetV5); err != nil {
-			return &PipeMessageError{pkt, err}
+			return &PipeMessageError{pkt, fmt.Errorf("netflow v5 decode: %w", err)}
 		}
 	case 9:
 		packetNFv9.Version = 9
-		if err := netflow.DecodeMessageNetFlow(buf, templates, &packetNFv9); err != nil {
-			return &PipeMessageError{pkt, err}
+		if err := netflow.DecodeMessageNetFlow(buf, templateStore, ctx, &packetNFv9); err != nil {
+			return &PipeMessageError{pkt, fmt.Errorf("netflow v9 decode: %w", err)}
 		}
 	case 10:
 		packetIPFIX.Version = 10
-		if err := netflow.DecodeMessageIPFIX(buf, templates, &packetIPFIX); err != nil {
-			return &PipeMessageError{pkt, err}
+		if err := netflow.DecodeMessageIPFIX(buf, templateStore, ctx, &packetIPFIX); err != nil {
+			return &PipeMessageError{pkt, fmt.Errorf("ipfix decode: %w", err)}
 		}
 	default:
 		return &PipeMessageError{pkt, fmt.Errorf("not a NetFlow packet")}
@@ -224,26 +217,39 @@ func (p *NetFlowPipe) DecodeFlow(msg interface{}) error {
 	}
 	defer p.producer.Commit(flowMessageSet)
 	if err != nil {
-		return &PipeMessageError{pkt, err}
+		return &PipeMessageError{pkt, fmt.Errorf("netflow produce: %w", err)}
 	}
-
-	return p.formatSend(flowMessageSet)
+	if err := p.formatSend(flowMessageSet); err != nil {
+		return &PipeMessageError{pkt, fmt.Errorf("netflow format/send: %w", err)}
+	}
+	return nil
 }
 
 func (p *NetFlowPipe) Close() {
 }
 
 // GetTemplatesForAllSources returns a copy of templates for all known NetFlow sources.
-func (p *NetFlowPipe) GetTemplatesForAllSources() map[string]map[uint64]interface{} {
-	p.templateslock.RLock()
-	defer p.templateslock.RUnlock()
-
-	ret := make(map[string]map[uint64]interface{})
-	for k, v := range p.templates {
-		ret[k] = v.GetTemplates()
+func (p *NetFlowPipe) GetTemplatesForAllSources() map[string]map[string]interface{} {
+	if p.templateStore == nil {
+		return nil
 	}
-
+	templatesAll := p.templateStore.GetAll()
+	ret := make(map[string]map[string]interface{}, len(templatesAll))
+	for key, systemTemplates := range templatesAll {
+		formatted := make(map[string]interface{}, len(systemTemplates))
+		for templateKey, template := range systemTemplates {
+			formatted[formatTemplateKey(templateKey)] = template
+		}
+		ret[key] = formatted
+	}
 	return ret
+}
+
+func formatTemplateKey(key uint64) string {
+	version := uint16(key >> 48)
+	obsDomainId := uint32((key >> 16) & 0xFFFFFFFF)
+	templateId := uint16(key & 0xFFFF)
+	return fmt.Sprintf("%d/%d/%d", version, obsDomainId, templateId)
 }
 
 // AutoFlowPipe dispatches to sFlow or NetFlow pipes based on payload.
@@ -266,6 +272,11 @@ func (p *AutoFlowPipe) Close() {
 	p.NetFlowPipe.Close()
 }
 
+func (p *AutoFlowPipe) Start() {
+	p.SFlowPipe.Start()
+	p.NetFlowPipe.Start()
+}
+
 // DecodeFlow detects the protocol and routes to the appropriate decoder.
 func (p *AutoFlowPipe) DecodeFlow(msg interface{}) error {
 	pkt, ok := msg.(*Message)
@@ -276,7 +287,7 @@ func (p *AutoFlowPipe) DecodeFlow(msg interface{}) error {
 
 	var proto uint32
 	if err := utils.BinaryDecoder(buf, &proto); err != nil {
-		return &PipeMessageError{pkt, err}
+		return &PipeMessageError{pkt, fmt.Errorf("protocol detect: %w", err)}
 	}
 
 	protoNetFlow := (proto & 0xFFFF0000) >> 16

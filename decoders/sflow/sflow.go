@@ -5,7 +5,7 @@ import (
 	"bytes"
 	"fmt"
 
-	"github.com/netsampler/goflow2/v2/decoders/utils"
+	"github.com/netsampler/goflow2/v3/decoders/utils"
 )
 
 // Opaque sample_data types according to https://sflow.org/SFLOW-DATAGRAM5.txt
@@ -51,6 +51,23 @@ const (
 	COUNTER_TYPE_VLAN      = 5
 	COUNTER_TYPE_CPU       = 1001
 )
+
+const dataFormatFormatMask = 0x00000fff
+
+// PackDataFormat builds an sFlow data_format from enterprise and format parts.
+func PackDataFormat(enterprise, format uint32) uint32 {
+	return (enterprise << 12) | (format & dataFormatFormatMask)
+}
+
+// DataFormatEnterprise returns the enterprise number from a packed sFlow data_format.
+func DataFormatEnterprise(dataFormat uint32) uint32 {
+	return dataFormat >> 12
+}
+
+// DataFormatFormat returns the format number from a packed sFlow data_format.
+func DataFormatFormat(dataFormat uint32) uint32 {
+	return dataFormat & dataFormatFormatMask
+}
 
 // DecoderError wraps an sFlow decode error.
 type DecoderError struct {
@@ -102,6 +119,8 @@ func DecodeIP(payload *bytes.Buffer) (uint32, []byte, error) {
 	}
 	var ip []byte
 	switch ipVersion {
+	case 0:
+		return ipVersion, nil, nil
 	case 1:
 		ip = make([]byte, 4)
 	case 2:
@@ -124,7 +143,11 @@ func DecodeCounterRecord(header *RecordHeader, payload *bytes.Buffer) (CounterRe
 	counterRecord := CounterRecord{
 		Header: *header,
 	}
-	switch header.DataFormat {
+	if DataFormatEnterprise(header.DataFormat) != 0 {
+		counterRecord.Data = RawRecord{Data: append([]byte(nil), payload.Bytes()...)}
+		return counterRecord, nil
+	}
+	switch DataFormatFormat(header.DataFormat) {
 	case COUNTER_TYPE_IF:
 		var ifCounters IfCounters
 		if err := utils.BinaryDecoder(payload,
@@ -173,7 +196,7 @@ func DecodeCounterRecord(header *RecordHeader, payload *bytes.Buffer) (CounterRe
 		counterRecord.Data = ethernetCounters
 	default:
 		var rawRecord RawRecord
-		rawRecord.Data = payload.Bytes()
+		rawRecord.Data = append([]byte(nil), payload.Bytes()...)
 		counterRecord.Data = rawRecord
 	}
 
@@ -185,29 +208,52 @@ func DecodeFlowRecord(header *RecordHeader, payload *bytes.Buffer) (FlowRecord, 
 	flowRecord := FlowRecord{
 		Header: *header,
 	}
+	if DataFormatEnterprise(header.DataFormat) != 0 {
+		flowRecord.Data = RawRecord{Data: append([]byte(nil), payload.Bytes()...)}
+		return flowRecord, nil
+	}
+	format := DataFormatFormat(header.DataFormat)
 	var err error
-	switch header.DataFormat {
+	switch format {
 	case FLOW_TYPE_RAW:
 		sampledHeader := SampledHeader{}
+		var headerLength uint32
 		if err := utils.BinaryDecoder(payload,
 			&sampledHeader.Protocol,
 			&sampledHeader.FrameLength,
 			&sampledHeader.Stripped,
-			&sampledHeader.OriginalLength,
+			&headerLength,
 		); err != nil {
 			return flowRecord, &RecordError{header.DataFormat, err}
 		}
-		sampledHeader.HeaderData = payload.Bytes()
+		var headerData []byte
+		if int(headerLength) > payload.Len() {
+			headerData = append([]byte(nil), payload.Bytes()...)
+			payload.Next(payload.Len())
+		} else {
+			headerData, err = readXDROpaqueWithLength(payload, headerLength)
+			if err != nil {
+				return flowRecord, &RecordError{header.DataFormat, err}
+			}
+		}
+		sampledHeader.OriginalLength = headerLength
+		sampledHeader.HeaderData = headerData
 		flowRecord.Data = sampledHeader
 	case FLOW_TYPE_ETH:
+		// Per sFlow v5 (RFC 3176), MAC addresses are encoded as XDR opaque
+		// fixed-length and padded to a multiple of 4 bytes. A 6-byte MAC is
+		// transmitted as 8 bytes (6 bytes of address + 2 zero pad bytes).
 		sampledEth := SampledEthernet{
 			SrcMac: make([]byte, 6),
 			DstMac: make([]byte, 6),
 		}
+		var srcMacPad, dstMacPad uint16
 		if err := utils.BinaryDecoder(payload,
 			&sampledEth.Length,
 			sampledEth.SrcMac,
+			&srcMacPad,
 			sampledEth.DstMac,
+			&dstMacPad,
 			&sampledEth.EthType,
 		); err != nil {
 			return flowRecord, &RecordError{header.DataFormat, err}
@@ -281,33 +327,47 @@ func DecodeFlowRecord(header *RecordHeader, payload *bytes.Buffer) (FlowRecord, 
 			&extendedGateway.AS,
 			&extendedGateway.SrcAS,
 			&extendedGateway.SrcPeerAS,
-			&extendedGateway.ASDestinations,
 		); err != nil {
 			return flowRecord, &RecordError{header.DataFormat, err}
 		}
-		var asPath []uint32
-		if extendedGateway.ASDestinations != 0 {
-			if err := utils.BinaryDecoder(payload,
-				&extendedGateway.ASPathType,
-				&extendedGateway.ASPathLength,
-			); err != nil {
+		var asPathCount uint32
+		if err := utils.BinaryDecoder(payload, &asPathCount); err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		if asPathCount > 1000 {
+			return flowRecord, &RecordError{header.DataFormat, fmt.Errorf("as-path segments of %d seems quite large", asPathCount)}
+		}
+		asPathSegments := make([]ASPathSegment, 0, asPathCount)
+		for i := 0; i < int(asPathCount); i++ {
+			var segmentType uint32
+			var segmentLength uint32
+			if err := utils.BinaryDecoder(payload, &segmentType, &segmentLength); err != nil {
 				return flowRecord, &RecordError{header.DataFormat, err}
 			}
-			// protection for as-path length
-			if extendedGateway.ASPathLength > 1000 {
-				return flowRecord, &RecordError{header.DataFormat, fmt.Errorf("as-path length of %d seems quite large", extendedGateway.ASPathLength)}
+			if segmentLength > 1000 {
+				return flowRecord, &RecordError{header.DataFormat, fmt.Errorf("as-path length of %d seems quite large", segmentLength)}
 			}
-			if int(extendedGateway.ASPathLength) > payload.Len()-4 {
-				return flowRecord, &RecordError{header.DataFormat, fmt.Errorf("invalid AS path length: %d", extendedGateway.ASPathLength)}
+			if int(segmentLength) > payload.Len()/4 {
+				return flowRecord, &RecordError{header.DataFormat, fmt.Errorf("invalid AS path length: %d", segmentLength)}
 			}
-			asPath = make([]uint32, extendedGateway.ASPathLength) // max size of 1000 for protection
-			if len(asPath) > 0 {
-				if err := utils.BinaryDecoder(payload, asPath); err != nil {
+			segmentPath := make([]uint32, segmentLength)
+			if len(segmentPath) > 0 {
+				if err := utils.BinaryDecoder(payload, segmentPath); err != nil {
 					return flowRecord, &RecordError{header.DataFormat, err}
 				}
 			}
+			asPathSegments = append(asPathSegments, ASPathSegment{
+				Type: segmentType,
+				Path: segmentPath,
+			})
 		}
-		extendedGateway.ASPath = asPath
+		extendedGateway.ASDestinations = asPathCount
+		extendedGateway.DstASPath = asPathSegments
+		if asPathCount == 1 {
+			extendedGateway.ASPathType = asPathSegments[0].Type
+			extendedGateway.ASPathLength = uint32(len(asPathSegments[0].Path))
+			extendedGateway.ASPath = asPathSegments[0].Path
+		}
 
 		if err := utils.BinaryDecoder(payload,
 			&extendedGateway.CommunitiesLength,
@@ -316,10 +376,10 @@ func DecodeFlowRecord(header *RecordHeader, payload *bytes.Buffer) (FlowRecord, 
 		}
 		// protection for communities length
 		if extendedGateway.CommunitiesLength > 1000 {
-			return flowRecord, &RecordError{header.DataFormat, fmt.Errorf("communities length of %d seems quite large", extendedGateway.ASPathLength)}
+			return flowRecord, &RecordError{header.DataFormat, fmt.Errorf("communities length of %d seems quite large", extendedGateway.CommunitiesLength)}
 		}
-		if int(extendedGateway.CommunitiesLength) > payload.Len()-4 {
-			return flowRecord, &RecordError{header.DataFormat, fmt.Errorf("invalid communities length: %d", extendedGateway.ASPathLength)}
+		if int(extendedGateway.CommunitiesLength) > payload.Len()/4 {
+			return flowRecord, &RecordError{header.DataFormat, fmt.Errorf("invalid communities length: %d", extendedGateway.CommunitiesLength)}
 		}
 		communities := make([]uint32, extendedGateway.CommunitiesLength) // max size of 1000 for protection
 		if len(communities) > 0 {
@@ -333,6 +393,63 @@ func DecodeFlowRecord(header *RecordHeader, payload *bytes.Buffer) (FlowRecord, 
 		extendedGateway.Communities = communities
 
 		flowRecord.Data = extendedGateway
+	case FLOW_TYPE_EXT_MPLS:
+		var mpls ExtendedMPLS
+		if mpls.NextHopIPVersion, mpls.NextHop, err = DecodeIP(payload); err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		if mpls.InLabelStack, err = decodeU32Vector(payload, "mpls in label stack"); err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		if mpls.OutLabelStack, err = decodeU32Vector(payload, "mpls out label stack"); err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		flowRecord.Data = mpls
+	case FLOW_TYPE_EXT_NAT:
+		var nat ExtendedNAT
+		if nat.SrcAddressIPVersion, nat.SrcAddress, err = DecodeIP(payload); err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		if nat.DstAddressIPVersion, nat.DstAddress, err = DecodeIP(payload); err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		flowRecord.Data = nat
+	case FLOW_TYPE_EXT_MPLS_TUNNEL:
+		var tunnel ExtendedMPLSTunnel
+		tunnel.TunnelLSPName, err = readXDRString(payload)
+		if err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		if err := utils.BinaryDecoder(payload, &tunnel.TunnelID, &tunnel.TunnelCOS); err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		flowRecord.Data = tunnel
+	case FLOW_TYPE_EXT_MPLS_VC:
+		var vc ExtendedMPLSVC
+		vc.VCInstanceName, err = readXDRString(payload)
+		if err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		if err := utils.BinaryDecoder(payload, &vc.VLLVCID, &vc.VCLabelCOS); err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		flowRecord.Data = vc
+	case FLOW_TYPE_EXT_MPLS_FEC:
+		var ftn ExtendedMPLSFTN
+		ftn.MPLSFTNDescr, err = readXDRString(payload)
+		if err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		if err := utils.BinaryDecoder(payload, &ftn.MPLSFTNMask); err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		flowRecord.Data = ftn
+	case FLOW_TYPE_EXT_MPLS_LVP_FEC:
+		var fec ExtendedMPLSLDPFEC
+		if err := utils.BinaryDecoder(payload, &fec.MPLSFecAddrPrefixLength); err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		flowRecord.Data = fec
 	case FLOW_TYPE_EGRESS_QUEUE:
 		var queue EgressQueue
 		if err := utils.BinaryDecoder(payload, &queue.Queue); err != nil {
@@ -341,22 +458,52 @@ func DecodeFlowRecord(header *RecordHeader, payload *bytes.Buffer) (FlowRecord, 
 		flowRecord.Data = queue
 	case FLOW_TYPE_EXT_ACL:
 		var acl ExtendedACL
-		if err := utils.BinaryDecoder(payload, &acl.Number, &acl.Name, &acl.Direction); err != nil {
+		if err := utils.BinaryDecoder(payload, &acl.Number); err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		name, err := readXDRString(payload)
+		if err != nil {
+			return flowRecord, &RecordError{header.DataFormat, err}
+		}
+		acl.Name = name
+		if err := utils.BinaryDecoder(payload, &acl.Direction); err != nil {
 			return flowRecord, &RecordError{header.DataFormat, err}
 		}
 		flowRecord.Data = acl
 	case FLOW_TYPE_EXT_FUNCTION:
 		var function ExtendedFunction
-		if err := utils.BinaryDecoder(payload, &function.Symbol); err != nil {
+		symbol, err := readXDRString(payload)
+		if err != nil {
 			return flowRecord, &RecordError{header.DataFormat, err}
 		}
+		function.Symbol = symbol
 		flowRecord.Data = function
 	default:
 		var rawRecord RawRecord
-		rawRecord.Data = payload.Bytes()
+		rawRecord.Data = append([]byte(nil), payload.Bytes()...)
 		flowRecord.Data = rawRecord
 	}
 	return flowRecord, nil
+}
+
+func decodeU32Vector(payload *bytes.Buffer, name string) ([]uint32, error) {
+	var length uint32
+	if err := utils.BinaryDecoder(payload, &length); err != nil {
+		return nil, err
+	}
+	if length > 1000 {
+		return nil, fmt.Errorf("%s length of %d seems quite large", name, length)
+	}
+	if int(length) > payload.Len()/4 {
+		return nil, fmt.Errorf("invalid %s length: %d", name, length)
+	}
+	values := make([]uint32, length)
+	if len(values) > 0 {
+		if err := utils.BinaryDecoder(payload, values); err != nil {
+			return nil, err
+		}
+	}
+	return values, nil
 }
 
 func DecodeSample(header *SampleHeader, payload *bytes.Buffer) (interface{}, error) {
@@ -441,6 +588,9 @@ func DecodeSample(header *SampleHeader, payload *bytes.Buffer) (interface{}, err
 			return sample, &FlowError{format, seq, fmt.Errorf("IPv4 [%w]", err)}
 		}
 		recordsCount = expandedFlowSample.FlowRecordsCount
+		if recordsCount > 1000 { // protection against ddos
+			return sample, &FlowError{format, seq, fmt.Errorf("too many flow records: %d", recordsCount)}
+		}
 		expandedFlowSample.Records = make([]FlowRecord, recordsCount)
 		sample = expandedFlowSample
 	case SAMPLE_FORMAT_DROP:
@@ -506,7 +656,7 @@ func DecodeSample(header *SampleHeader, payload *bytes.Buffer) (interface{}, err
 func DecodeMessageVersion(payload *bytes.Buffer, packetV5 *Packet) error {
 	var version uint32
 	if err := utils.BinaryDecoder(payload, &version); err != nil {
-		return &DecoderError{err}
+		return &DecoderError{fmt.Errorf("version [%w]", err)}
 	}
 	packetV5.Version = version
 
@@ -518,10 +668,12 @@ func DecodeMessageVersion(payload *bytes.Buffer, packetV5 *Packet) error {
 
 func DecodeMessage(payload *bytes.Buffer, packetV5 *Packet) error {
 	if err := utils.BinaryDecoder(payload, &packetV5.IPVersion); err != nil {
-		return &DecoderError{err}
+		return &DecoderError{fmt.Errorf("IP version [%w]", err)}
 	}
 	var ip []byte
 	switch packetV5.IPVersion {
+	case 0:
+		ip = nil
 	case 1:
 		ip = make([]byte, 4)
 		if err := utils.BinaryDecoder(payload, ip); err != nil {
@@ -543,23 +695,33 @@ func DecodeMessage(payload *bytes.Buffer, packetV5 *Packet) error {
 		&packetV5.Uptime,
 		&packetV5.SamplesCount,
 	); err != nil {
-		return &DecoderError{err}
+		return &DecoderError{fmt.Errorf("header [%w]", err)}
 	}
 	if packetV5.SamplesCount > 1000 {
 		return &DecoderError{fmt.Errorf("too many samples: %d", packetV5.SamplesCount)}
 	}
 
 	packetV5.Samples = make([]interface{}, int(packetV5.SamplesCount)) // max size of 1000 for protection
-	for i := 0; i < int(packetV5.SamplesCount) && payload.Len() >= 8; i++ {
+	for i := 0; i < int(packetV5.SamplesCount); i++ {
+		if payload.Len() < 8 {
+			return &DecoderError{fmt.Errorf("sample %d header truncated: need 8 bytes, got %d", i, payload.Len())}
+		}
 		header := SampleHeader{}
 		if err := utils.BinaryDecoder(payload, &header.Format, &header.Length); err != nil {
 			return &DecoderError{fmt.Errorf("header [%w]", err)}
 		}
 		if int(header.Length) > payload.Len() {
-			break
+			return &DecoderError{fmt.Errorf("sample %d length %d exceeds remaining payload %d", i, header.Length, payload.Len())}
 		}
 		sampleReader := bytes.NewBuffer(payload.Next(int(header.Length)))
 
+		if DataFormatEnterprise(header.Format) != 0 || !isKnownSampleFormat(DataFormatFormat(header.Format)) {
+			packetV5.Samples[i] = RawSample{
+				Header: header,
+				Data:   append([]byte(nil), sampleReader.Bytes()...),
+			}
+			continue
+		}
 		sample, err := DecodeSample(&header, sampleReader)
 		if err != nil {
 			return &DecoderError{fmt.Errorf("sample [%w]", err)}
@@ -569,4 +731,13 @@ func DecodeMessage(payload *bytes.Buffer, packetV5 *Packet) error {
 	}
 
 	return nil
+}
+
+func isKnownSampleFormat(format uint32) bool {
+	switch format {
+	case SAMPLE_FORMAT_FLOW, SAMPLE_FORMAT_COUNTER, SAMPLE_FORMAT_EXPANDED_FLOW, SAMPLE_FORMAT_EXPANDED_COUNTER, SAMPLE_FORMAT_DROP:
+		return true
+	default:
+		return false
+	}
 }

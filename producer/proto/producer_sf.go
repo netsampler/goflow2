@@ -1,9 +1,11 @@
 package protoproducer
 
 import (
-	"github.com/netsampler/goflow2/v2/decoders/sflow"
-	flowmessage "github.com/netsampler/goflow2/v2/pb"
-	"github.com/netsampler/goflow2/v2/producer"
+	"fmt"
+
+	"github.com/netsampler/goflow2/v3/decoders/sflow"
+	flowmessage "github.com/netsampler/goflow2/v3/pb"
+	"github.com/netsampler/goflow2/v3/producer"
 )
 
 // GetSFlowFlowSamples returns only flow samples from an sFlow packet.
@@ -35,7 +37,7 @@ func ParseSampledHeaderConfig(flowMessage *ProtoProducerMessage, sampledHeader *
 		}
 
 		if err := config.ParsePacket(flowMessage, data); err != nil {
-			return err
+			return fmt.Errorf("sflow sampled header: %w", err)
 		}
 	}
 	return nil
@@ -60,20 +62,28 @@ func SearchSFlowSampleConfig(flowMessage *ProtoProducerMessage, flowSample inter
 	}
 
 	var ipNh, ipSrc, ipDst []byte
+	// the frame length of a sampled header is kept over the IP packet length
+	// of a sampled IPv4/IPv6 record, whatever the order of the records
+	var hasFrameLength bool
 	flowMessage.Packets = 1
 	for _, record := range records {
 		switch recordData := record.Data.(type) {
 		case sflow.SampledHeader:
-			flowMessage.Bytes = uint64(recordData.FrameLength)
+			if recordData.FrameLength > 0 {
+				flowMessage.Bytes = uint64(recordData.FrameLength)
+				hasFrameLength = true
+			}
 			if err := ParseSampledHeaderConfig(flowMessage, &recordData, config); err != nil { // todo: make function configurable
-				return err
+				return fmt.Errorf("sflow sampled header: %w", err)
 			}
 		case sflow.SampledIPv4:
 			ipSrc = recordData.SrcIP
 			ipDst = recordData.DstIP
 			flowMessage.SrcAddr = ipSrc
 			flowMessage.DstAddr = ipDst
-			flowMessage.Bytes = uint64(recordData.Length)
+			if !hasFrameLength {
+				flowMessage.Bytes = uint64(recordData.Length)
+			}
 			flowMessage.Proto = recordData.Protocol
 			flowMessage.SrcPort = recordData.SrcPort
 			flowMessage.DstPort = recordData.DstPort
@@ -84,7 +94,9 @@ func SearchSFlowSampleConfig(flowMessage *ProtoProducerMessage, flowSample inter
 			ipDst = recordData.DstIP
 			flowMessage.SrcAddr = ipSrc
 			flowMessage.DstAddr = ipDst
-			flowMessage.Bytes = uint64(recordData.Length)
+			if !hasFrameLength {
+				flowMessage.Bytes = uint64(recordData.Length)
+			}
 			flowMessage.Proto = recordData.Protocol
 			flowMessage.SrcPort = recordData.SrcPort
 			flowMessage.DstPort = recordData.DstPort
@@ -99,10 +111,11 @@ func SearchSFlowSampleConfig(flowMessage *ProtoProducerMessage, flowSample inter
 			ipNh = recordData.NextHop
 			flowMessage.BgpNextHop = ipNh
 			flowMessage.BgpCommunities = recordData.Communities
-			flowMessage.AsPath = recordData.ASPath
-			if len(recordData.ASPath) > 0 {
-				flowMessage.DstAs = recordData.ASPath[len(recordData.ASPath)-1]
-				flowMessage.NextHopAs = recordData.ASPath[0]
+			asPath := flattenASPath(recordData)
+			flowMessage.AsPath = asPath
+			if len(asPath) > 0 {
+				flowMessage.DstAs = asPath[len(asPath)-1]
+				flowMessage.NextHopAs = asPath[0]
 			} else {
 				flowMessage.DstAs = recordData.AS
 			}
@@ -120,13 +133,36 @@ func SearchSFlowSampleConfig(flowMessage *ProtoProducerMessage, flowSample inter
 
 }
 
+// flattenASPath returns the AS path of an ExtendedGateway record as a single
+// list of ASNs. All segments of DstASPath are concatenated in order, so the
+// first element is the neighbouring AS and the last element is the destination
+// AS (the last member when the final segment is an AS_SET). The legacy ASPath
+// field is used when DstASPath is empty.
+func flattenASPath(gw sflow.ExtendedGateway) []uint32 {
+	switch len(gw.DstASPath) {
+	case 0:
+		return gw.ASPath
+	case 1:
+		return gw.DstASPath[0].Path
+	}
+	var n int
+	for _, segment := range gw.DstASPath {
+		n += len(segment.Path)
+	}
+	asPath := make([]uint32, 0, n)
+	for _, segment := range gw.DstASPath {
+		asPath = append(asPath, segment.Path...)
+	}
+	return asPath
+}
+
 // SearchSFlowSamplesConfig maps sFlow samples into producer messages.
 func SearchSFlowSamplesConfig(samples []interface{}, config PacketMapper) (flowMessageSet []producer.ProducerMessage, err error) {
 	for _, flowSample := range samples {
 		fmsg := protoMessagePool.Get().(*ProtoProducerMessage)
 		fmsg.Reset()
 		if err := SearchSFlowSampleConfig(fmsg, flowSample, config); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("sflow sample: %w", err)
 		}
 		flowMessageSet = append(flowMessageSet, fmsg)
 	}
@@ -146,7 +182,7 @@ func ProcessMessageSFlowConfig(packet *sflow.Packet, config ProtoProducerConfig)
 	flowSamples := GetSFlowFlowSamples(packet)
 	flowMessageSet, err = SearchSFlowSamplesConfig(flowSamples, cfgSFlow)
 	if err != nil {
-		return flowMessageSet, err
+		return flowMessageSet, fmt.Errorf("sflow flow samples: %w", err)
 	}
 	for _, msg := range flowMessageSet {
 		fmsg, ok := msg.(*ProtoProducerMessage)

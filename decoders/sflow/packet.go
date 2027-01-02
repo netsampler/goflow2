@@ -1,6 +1,6 @@
 package sflow
 
-import "github.com/netsampler/goflow2/v2/decoders/utils"
+import "github.com/netsampler/goflow2/v3/decoders/utils"
 
 // Packet represents a decoded sFlow datagram.
 type Packet struct {
@@ -13,6 +13,9 @@ type Packet struct {
 	SamplesCount   uint32          `json:"samples-count"`
 	Samples        []interface{}   `json:"samples"`
 }
+
+// DecodedPacket marks this packet as a decoded flow payload.
+func (*Packet) DecodedPacket() {}
 
 // SampleHeader contains common sample header fields.
 type SampleHeader struct {
