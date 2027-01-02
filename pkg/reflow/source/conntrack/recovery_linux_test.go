@@ -23,17 +23,12 @@ import (
 )
 
 func TestConntrackFailuresKeepExporting(t *testing.T) {
-	t.Run("default", func(t *testing.T) { testConntrackFailuresKeepExporting(t, 0) })
-	t.Run("with stale hints", func(t *testing.T) { testConntrackFailuresKeepExporting(t, 60000) })
-}
-
-func testConntrackFailuresKeepExporting(t *testing.T, staleCacheGraceMS int) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	first := &scriptedNetlink{ctx: ctx, dumps: make(chan uint32, 1), replies: make(chan netlinkRead)}
 	second := &scriptedNetlink{ctx: ctx, dumps: make(chan uint32, 1), replies: make(chan netlinkRead)}
 	nl := first
 	var opens int
-	src := conntrack.NewTestSource(staleCacheGraceMS, func() (conntrack.TestNetlinkConn, error) {
+	src := conntrack.NewTestSource(func() (conntrack.TestNetlinkConn, error) {
 		opens++
 		switch opens {
 		case 1:
@@ -98,24 +93,11 @@ func testConntrackFailuresKeepExporting(t *testing.T, staleCacheGraceMS int) {
 	}
 	observed := entry.Reply.Reverse()
 	export := newFlowExporter(t, src, observed)
-	checkFallback := func(previous *conntrack.Entry) {
+	checkFallback := func() {
 		t.Helper()
-		fields := export(observed.Src.String(), observed.SrcPort, false)
-		if staleCacheGraceMS == 0 || previous == nil {
-			if fields["conntrack_stale"] != nil || fields["conntrack_stale_pre_nat_src_addr"] != nil {
-				t.Fatalf("unexpected last-known mapping: %v", fields)
-			}
-			return
-		}
-		if fields["conntrack_stale"] != true ||
-			fields["conntrack_stale_pre_nat_src_addr"] != previous.Original.Src.String() ||
-			fields["conntrack_stale_pre_nat_src_port"] != float64(previous.Original.SrcPort) ||
-			fields["conntrack_stale_post_nat_src_addr"] != observed.Src.String() ||
-			fields["conntrack_stale_post_nat_src_port"] != float64(observed.SrcPort) {
-			t.Fatalf("wrong last-known mapping: %v", fields)
-		}
+		export(observed.Src.String(), observed.SrcPort, false)
 	}
-	checkFallback(nil)
+	checkFallback()
 
 	// An error in the first dump's completion message still permits exports.
 	seq := nextDump()
@@ -123,7 +105,7 @@ func testConntrackFailuresKeepExporting(t *testing.T, staleCacheGraceMS int) {
 	errno := -int32(unix.ENOBUFS)
 	binary.NativeEndian.PutUint32(status, uint32(errno))
 	reply(nil, netlinkcapture.Message{Sequence: seq, Type: unix.NLMSG_DONE, Data: status})
-	checkFallback(nil)
+	checkFallback()
 
 	seq = nextDump()
 	reply(nil, conntrack.EncodeTestEntry(entry, seq), netlinkcapture.Message{Sequence: seq, Type: unix.NLMSG_DONE})
@@ -133,9 +115,9 @@ func testConntrackFailuresKeepExporting(t *testing.T, staleCacheGraceMS int) {
 	reply(unix.ENOBUFS)
 	failedSeq := nextDump()
 	reply(nil, conntrack.EncodeTestEntry(entry, failedSeq))
-	checkFallback(&entry)
+	checkFallback()
 	reply(unix.ENOBUFS)
-	checkFallback(&entry)
+	checkFallback()
 
 	// A different client reuses the observed NAT tuple. A late reply from the
 	// failed attempt must neither restore the old alias nor finish this dump.
@@ -146,7 +128,7 @@ func testConntrackFailuresKeepExporting(t *testing.T, staleCacheGraceMS int) {
 	seq = nextDump()
 	reply(nil, conntrack.EncodeTestEntry(replacement, seq), conntrack.EncodeTestEntry(entry, failedSeq),
 		netlinkcapture.Message{Sequence: failedSeq, Type: unix.NLMSG_DONE})
-	checkFallback(nil)
+	checkFallback()
 	reply(nil, netlinkcapture.Message{Sequence: seq, Type: unix.NLMSG_DONE})
 	export(replacement.Original.Src.String(), replacement.Original.SrcPort, true)
 
@@ -154,7 +136,7 @@ func testConntrackFailuresKeepExporting(t *testing.T, staleCacheGraceMS int) {
 	// socket starts with an empty cache and its own sequence numbers.
 	reply(io.EOF)
 	nl = second
-	checkFallback(&replacement)
+	checkFallback()
 	seq = nextDump()
 	reply(nil, conntrack.EncodeTestEntry(entry, seq), netlinkcapture.Message{Sequence: seq, Type: unix.NLMSG_DONE})
 	export(entry.Original.Src.String(), entry.Original.SrcPort, true)
@@ -162,7 +144,7 @@ func testConntrackFailuresKeepExporting(t *testing.T, staleCacheGraceMS int) {
 
 // Run captured bytes through ReFlow's processor and encoder and assert what
 // arrives at the collector socket after sending through its UDP sink.
-func newFlowExporter(t *testing.T, src *conntrack.Source, observed conntrack.Tuple) func(string, uint16, bool) map[string]any {
+func newFlowExporter(t *testing.T, src *conntrack.Source, observed conntrack.Tuple) func(string, uint16, bool) {
 	t.Helper()
 	collector, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -188,7 +170,7 @@ func newFlowExporter(t *testing.T, src *conntrack.Source, observed conntrack.Tup
 	binary.BigEndian.PutUint16(frame[34:36], observed.SrcPort)
 	binary.BigEndian.PutUint16(frame[36:38], observed.DstPort)
 
-	return func(srcAddr string, srcPort uint16, enriched bool) map[string]any {
+	return func(srcAddr string, srcPort uint16, enriched bool) {
 		t.Helper()
 		flows, err := p.Process(&event.Event{Source: event.SourceMetadata{Network: "af_packet", Type: "bytes"}, Payload: frame})
 		if err != nil || len(flows) != 1 {
@@ -222,13 +204,9 @@ func newFlowExporter(t *testing.T, src *conntrack.Source, observed conntrack.Tup
 			if fields["nat_src_addr"] != observed.Src.String() || fields["nat_src_port"] != float64(observed.SrcPort) {
 				t.Fatalf("enriched export missing translated endpoint: %v", fields)
 			}
-			if fields["conntrack_stale"] != nil {
-				t.Fatalf("confirmed mapping marked stale: %v", fields)
-			}
 		} else if fields["nat_src_addr"] != nil || fields["nat_src_port"] != nil {
 			t.Fatalf("unenriched export contains stale NAT fields: %v", fields)
 		}
-		return fields
 	}
 }
 

@@ -89,49 +89,33 @@ enrichment resumes when a complete dump reconciles the cache.
 
 Live events update the cache as they arrive. The `resync_interval_ms` timer
 starts after each successful dump and schedules the next full-table check.
+A receive overflow between dumps triggers an immediate resync unless a retry
+is already scheduled.
 
 ```mermaid
 flowchart TD
-    Startup["ReFlow starts"] --> Dump["Read full conntrack table"]
+    Startup["ReFlow starts"] --> Open["Open and subscribe to Netlink"]
+    Open -->|Subscribed| Dump["Read full conntrack table"]
+    Open -->|Open or subscribe error| Reconnect["Invalidate cache and back off"]
+    Reconnect -->|Open a fresh socket| Open
+
     Dump -->|Success| Cache["NAT cache ready"]
-    Dump -->|Success| Timer["Wait 30 seconds by default"]
-    Timer --> Dump
+    Dump -->|Success| Live["Read live Netlink events"]
+    Dump -->|"ENOBUFS, EBUSY, timeout, or interrupted dump"| Retry["Invalidate cache and back off"]
+    Retry -->|Reuse socket| Dump
+    Dump -->|Other dump errors| Reconnect
 
-    Live["Live Netlink events"] -->|"NEW / UPDATE / DESTROY"| Cache
-
-    Dump -->|Transient failure| Retry["Invalidate cache and back off"]
-    Retry --> Dump
-    Live -->|Receive overflow| Reset["Invalidate cache and resync now"]
-    Reset --> Dump
+    Live -->|"NEW / UPDATE / DESTROY"| Cache
+    Live -->|"Scheduled deadline (30 seconds by default)"| Dump
+    Live -->|"Receive overflow (ENOBUFS)"| Reset["Invalidate cache"]
+    Reset -->|Resync now or keep pending retry| Dump
+    Live -->|Other read or decode errors| Reconnect
 
     Packet["Captured packet"] --> Lookup{"Confirmed NAT mapping?"}
     Cache -.-> Lookup
     Lookup -->|Yes| Enriched["Export with NAT enrichment"]
     Lookup -->|No| Observed["Export observed IPs and ports"]
 ```
-
-For the shared Netlink input, `conntrack.stale_cache_grace_ms` optionally exposes
-last-known mappings after a receive or resync failure. For example, set it to
-`2000` for a two-second grace period. The default `0` disables stale hints. The
-window starts at the first failure and retries do not extend it. Expired kernel
-entries and mappings invalidated by a known deletion or replacement are also
-excluded.
-
-When a packet matches a last-known mapping, ReFlow adds `conntrack_stale: true`
-and `conntrack_stale_pre_nat_*` and `conntrack_stale_post_nat_*` addresses and
-ports in the packet's direction. It keeps the observed tuple as the primary
-tuple even with `tuple_view: pre_nat`. `conntrack_match` stays false because
-the cached mapping is unconfirmed. Stale hints never populate standard `nat_*`
-fields.
-For example, a WAN record can keep `src_addr: 203.0.113.9` and include
-`conntrack_stale_pre_nat_src_addr: 192.168.1.20` as a last-known value.
-
-Canonical JSON can carry these fields directly. With packet aggregation,
-include `key:conntrack_stale` and the desired `key:conntrack_stale_pre_nat_*`
-and `key:conntrack_stale_post_nat_*` fields in the aggregator, with
-`aggregate_missing: true`. Use full field names such as
-`key:conntrack_stale_pre_nat_src_addr`. This keeps packets with different hints
-in separate buckets. Standard IPFIX and NetFlow templates omit the stale hints.
 
 The older eBPF-only `/proc` enrichment remains available for compatibility. If
 a table read fails, ReFlow logs the error, clears the cache, and retries while

@@ -62,18 +62,11 @@ type Cache struct {
 	limit                   int
 	generation              uint64
 	unavailable             bool
-	staleGrace              time.Duration
-	staleUntil              time.Time
-	staleAliases            map[Tuple]Match
 	hits, misses, evictions atomic.Uint64
 }
 
 func NewCache(limit int) *Cache {
-	return newCache(limit, 0)
-}
-
-func newCache(limit int, staleGrace time.Duration) *Cache {
-	return &Cache{entries: make(map[Tuple]*cacheEntry), aliases: make(map[Tuple]Match), order: list.New(), limit: max(1, limit), staleGrace: staleGrace}
+	return &Cache{entries: make(map[Tuple]*cacheEntry), aliases: make(map[Tuple]Match), order: list.New(), limit: max(1, limit)}
 }
 
 func aliases(e Entry) [4]Tuple {
@@ -105,41 +98,24 @@ func (c *Cache) Upsert(e Entry) {
 	item := &cacheEntry{entry: e, generation: c.generation, element: c.order.PushFront(e.Original)}
 	c.entries[e.Original] = item
 	for i, tuple := range aliases(e) {
-		if old, ok := c.staleAliases[tuple]; ok && (old.Entry.Original != e.Original ||
-			old.Entry.Reply != e.Reply || !matchingConnectionID(old.Entry.ID, e.ID)) {
-			c.removeStaleAliases(old.Entry)
-		}
 		c.aliases[tuple] = Match{Entry: e, ReplyDirection: i >= 2}
 	}
 }
 
-func (c *Cache) Delete(original Tuple) { c.DeleteEntry(Entry{Original: original}) }
+func (c *Cache) Delete(original Tuple) { c.mu.Lock(); defer c.mu.Unlock(); c.remove(original) }
 
 // DeleteEntry ignores a delayed destroy for an older connection that reused
 // the same tuple. The kernel connection ID distinguishes those lifetimes.
 func (c *Cache) DeleteEntry(entry Entry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if old, ok := c.staleAliases[entry.Original]; ok && old.Entry.Original == entry.Original && matchingConnectionID(old.Entry.ID, entry.ID) {
-		c.removeStaleAliases(old.Entry)
-	}
 	if current := c.entries[entry.Original]; current != nil {
-		if matchingConnectionID(current.entry.ID, entry.ID) {
+		if entry.ID == 0 || current.entry.ID == 0 || current.entry.ID == entry.ID {
 			c.remove(entry.Original)
 		} else {
 			// A stale destroy also proves that the replacement must survive
 			// this snapshot even if its dump record precedes that event.
 			current.generation = c.generation
-		}
-	}
-}
-
-func matchingConnectionID(a, b uint32) bool { return a == 0 || b == 0 || a == b }
-
-func (c *Cache) removeStaleAliases(entry Entry) {
-	for _, tuple := range aliases(entry) {
-		if m, ok := c.staleAliases[tuple]; ok && m.Entry.Original == entry.Original {
-			delete(c.staleAliases, tuple)
 		}
 	}
 }
@@ -163,26 +139,6 @@ func (c *Cache) Lookup(tuple Tuple) (Match, bool) {
 	return m, ok
 }
 
-// LookupStale returns a last-known mapping during the configured recovery grace
-// period. Callers must distinguish it from a confirmed Lookup result.
-func (c *Cache) LookupStale(tuple Tuple) (Match, bool) {
-	if c.staleGrace == 0 {
-		return Match{}, false
-	}
-	c.mu.RLock()
-	m, ok := c.staleAliases[tuple]
-	until := c.staleUntil
-	c.mu.RUnlock()
-	if !ok {
-		return Match{}, false
-	}
-	now := time.Now()
-	if !now.Before(until) || (!m.Entry.Expires.IsZero() && !now.Before(m.Entry.Expires)) {
-		return Match{}, false
-	}
-	return m, true
-}
-
 // BeginSnapshot and EndSnapshot reconcile missed destroy events. The source
 // applies multicast updates and dump replies on a single reader during a dump.
 func (c *Cache) BeginSnapshot() { c.mu.Lock(); defer c.mu.Unlock(); c.generation++ }
@@ -195,24 +151,13 @@ func (c *Cache) EndSnapshot() {
 		}
 	}
 	c.unavailable = false
-	c.staleAliases = nil
 }
 
-// invalidate hides lookups until a complete dump reconciles the cache. Only the
-// first failure can retain last-known aliases; retries never extend their grace.
+// invalidate discards mappings and disables lookups until a complete dump
+// reconciles the cache. Events and partial dumps can still populate it.
 func (c *Cache) invalidate() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.staleGrace > 0 {
-		now := time.Now()
-		if !c.unavailable && len(c.aliases) > 0 {
-			c.staleAliases = c.aliases
-			c.staleUntil = now.Add(c.staleGrace)
-			c.aliases = make(map[Tuple]Match)
-		} else if !now.Before(c.staleUntil) {
-			c.staleAliases = nil
-		}
-	}
 	c.unavailable = true
 	c.clear()
 }
@@ -220,7 +165,6 @@ func (c *Cache) invalidate() {
 func (c *Cache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.staleAliases = nil
 	c.clear()
 }
 

@@ -42,9 +42,9 @@ func EncodeTestEntry(e Entry, sequence uint32) netlinkcapture.Message {
 type TestNetlinkConn = netlinkConn
 
 // NewTestSource can exercise socket failures without kernel privileges.
-func NewTestSource(staleCacheGraceMS int, open func() (TestNetlinkConn, error)) *Source {
+func NewTestSource(open func() (TestNetlinkConn, error)) *Source {
 	return newSource(config.SourceConfig{Conntrack: config.ConntrackSourceConfig{
-		Name: "router", MaxEntries: 8, ResyncIntervalMS: 30000, StaleCacheGraceMS: staleCacheGraceMS,
+		Name: "router", MaxEntries: 8, ResyncIntervalMS: 30000,
 	}}, func(config.ConntrackSourceConfig) (netlinkConn, error) { return open() })
 }
 

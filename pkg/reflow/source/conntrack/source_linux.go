@@ -48,8 +48,7 @@ func New(cfg config.SourceConfig) (*Source, error) {
 
 func newSource(cfg config.SourceConfig, open func(config.ConntrackSourceConfig) (netlinkConn, error)) *Source {
 	closed, stop := context.WithCancel(context.Background())
-	cache := newCache(cfg.Conntrack.MaxEntries, time.Duration(cfg.Conntrack.StaleCacheGraceMS)*time.Millisecond)
-	return &Source{cfg: cfg, cache: cache, openConn: open, closed: closed, stop: stop}
+	return &Source{cfg: cfg, cache: NewCache(cfg.Conntrack.MaxEntries), openConn: open, closed: closed, stop: stop}
 }
 
 func openConntrack(cfg config.ConntrackSourceConfig) (netlinkConn, error) {
@@ -100,7 +99,7 @@ func (s *Source) Start(parent context.Context, emit func(*event.Event) error) er
 	defer stop()
 
 	s.cache.invalidate()
-	defer s.cache.Clear()
+	defer s.cache.invalidate()
 	interval := time.Duration(s.cfg.Conntrack.ResyncIntervalMS) * time.Millisecond
 	next := time.Now()
 	var retryDelay time.Duration
